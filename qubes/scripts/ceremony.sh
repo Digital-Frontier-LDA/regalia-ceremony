@@ -909,8 +909,8 @@ step_kms_dkek() (
       check_scheme || return 1
       scheme=(--threshold "$(K)" --shares "$(N)")
       ;;
-    backup|restore|reconcile) ;;
-    *) err "choose kms-dkek mint, backup, restore or reconcile"; return 1;;
+    backup|restore|reconcile|fingerprint|verify-registry) ;;
+    *) err "choose a kms-dkek step using --help"; return 1;;
   esac
   if [ "${2:-}" != --help ] && [ "${2:-}" != -h ] && [ "${CEREMONY_SIMULATE:-}" != 1 ]; then
     unset CEREMONY_ALLOW_NONTMPFS CEREMONY_ALLOW_SWAP
@@ -3098,11 +3098,16 @@ step_owner_cards() {
 # and the digest's first 8 hex) typed at the terminal (a test stands in for the terminal here; offline-keys.py itself
 # has no test switch).
 card_record_sign() {
-  local sealed="$1" sd="$2" fact1="" fact2=""
+  local sealed="$1" sd="$2" fact1="" fact2="" fingerprint registry_args=()
   shift 2
   { read -r fact1; read -r fact2; } < <(rk_facts match)
+  if [ -n "${CEREMONY_KMS_DKEK_REGISTRY:-}" ]; then
+    fingerprint="$(python3 -Es "$HERE/kms-dkek.py" fingerprint --registry "$CEREMONY_KMS_DKEK_REGISTRY")" || return 1
+    registry_args=(--kms-dkek-registry-sha256 "$fingerprint")
+  fi
   python3 -Es "$HERE/offline-keys.py" card-record --sealed "$sealed" --cards "$WORK/cards/cards.json" \
-      --release-import "$fact1" --release-import "$fact2" --state-dir "$sd" --out "$WORK/cards" "$@" < "$(oa_shares_in)"
+      --release-import "$fact1" --release-import "$fact2" --state-dir "$sd" --out "$WORK/cards" \
+      "${registry_args[@]}" "$@" < "$(oa_shares_in)"
 }
 card_record_sealed() { # the sealed set the root signs from: step o's in this session, else a later session's archived copy
   if [ -s "$WORK/offline/offline-keys.sealed.json" ]; then printf '%s' "$WORK/offline/offline-keys.sealed.json"

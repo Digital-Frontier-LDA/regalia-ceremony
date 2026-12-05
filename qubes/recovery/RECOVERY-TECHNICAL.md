@@ -167,11 +167,11 @@ an archived copy would be wrong — reissue them from the provider account inste
 
 ## 3D. KMS token DKEK mint, backup and replacement
 
-Each KMS token gets a separate DKEK and a separate OpenSC Shamir password set. The tool carries
-forward the ceremony's 4-of-6 default. Confirm the threshold, share count, holder assignments
-and approved media for these sets before production use. OpenSC's password split requires at
-least three shares. Keep PIN custody separate. Use the offline ceremony environment with swap
-off and keep the DKEK materials off the KMS hosts.
+Each KMS token gets a separate DKEK and a separate 4-of-6 OpenSC Shamir password set. Use the
+same holders, in the same order, and the same approved offline media as the DKEK break-glass
+set. Transcribe each share by hand and verify the handwritten readback. Keep PIN custody
+separate. Use the offline ceremony environment with swap off and keep the DKEK materials off
+the KMS hosts.
 
 **Before initializing either token**, confirm it is a SmartCard-HSM with firmware that reports
 the actual nonzero, eight-byte DKEK key check value (KCV) through OpenSC after import. A firmware
@@ -179,16 +179,32 @@ version that returns all zeros, including the documented Pico HSM 6.6 case, is u
 this procedure. The shared KCV parser treats zero as missing evidence. The funding recovery
 drill can prove a domain by unwrapping its carrier key. This ceremony step has no equivalent
 proof and will leave an import with an unusable or mismatched KCV unverified. Emulator tests
-cover the OpenSC 0.27.1 protocol and these refusal cases. Qualification of specific production
-token and firmware combinations requires a separate hardware run.
+cover the OpenSC 0.27.1 protocol and these refusal cases. Production firmware qualification
+is tracked in `regalia-ceremony-8xc`.
 
-Use one current, trusted fleet registry across mint and recovery sessions. Create its directory
-with mode 0700 on the offline registry volume. Preserve the whole directory, including pending
-reservations and retirement records. Each record holds the encrypted `dkek.pbe` bytes, the
-domain fingerprint, the share set parameters and the hashed token binding. Keep password shares
-on their assigned media. Obtain the device ID (32 lowercase hex characters) and target serial
-from the independent private inventory. Keep the registry and identifiers in private ceremony
-records.
+Keep the primary fleet registry in a mode-0700 directory in the offline ceremony kit. After
+each completed change, preserve the whole registry, including reservations and retirements,
+in recovery copies with each custodian's approved break-glass media. The registry holds the
+encrypted `dkek.pbe` bytes, domain fingerprints, share set parameters, backup receipts and hashed
+token bindings. Keep the individual password shares on their assigned media. Obtain the device
+ID (32 lowercase hex characters) and target serial from the independent private inventory.
+
+With the registry stable, run the card ceremony with `CEREMONY_KMS_DKEK_REGISTRY` set to the
+kit's primary registry directory. Step k fingerprints the registry and signs the fingerprint in
+the card ceremony record's writer provenance (`--kms-dkek-registry-sha256=`). Verify a recovery
+copy before using it. Use the newest card ceremony record established by the verified chain
+after genesis or by the ceremony sheet before genesis, the matching current trusted signing
+state, and the independently pinned root public key.
+
+```bash
+./ceremony.sh kms-dkek verify-registry --registry "$recovery_copy" \
+  --card-record "$current_card_record" --state-dir "$current_signing_state" --root-key "$pinned_root_key"
+```
+
+The verifier checks the record's signature and freshness against the trusted signing state,
+then compares the signed fingerprint with the copy. A stale record or different registry
+fingerprint blocks verification. Preserve the live primary registry through an interrupted
+operation so its reservations are available for reconciliation.
 
 1. **Mint.** Prepare the fresh target under the existing hardened initialization procedure
    (`hsm-init-hardened.sh`, retry reset off and `--dkek-shares 1`). Attach only that token and
@@ -211,11 +227,12 @@ records.
    or completes import if the token still has one pending share. An interrupted write before
    reservation can leave a private RAM journal. It cannot authorize backup or import.
 
-2. **Back up.** Use an owner-only directory (0700) on each approved custody volume. Pass one
-   directory per mounted filesystem in the existing custodian order. The command checks
-   filesystem device IDs before writing and refuses duplicate volume identities and the RAM
-   or registry filesystem. Each custody filesystem receives one owner-only plaintext
-   `<device-id>.dkek-share` file for this device. The example uses six volumes.
+2. **Back up.** Use an owner-only directory (0700) on each approved offline custody volume.
+   Pass one directory per backing filesystem in the existing custodian order. Use the offline
+   terminal to copy the device ID, prime, share ID and value onto each holder's blank
+   handwritten form. Type each line back from the form with echo off when prompted.
+   Prepare the blank forms and keep the screen private. Each custody filesystem receives
+   that holder's owner-only plaintext `<device-id>.dkek-share` file as well.
 
    ```bash
    ./ceremony.sh kms-dkek backup --registry "$registry" --device "$device" --work "$work" \
@@ -223,13 +240,18 @@ records.
      --media "$volume4" --media "$volume5" --media "$volume6"
    ```
 
-   The command syncs and reads back the files, verifies that every quorum of size k
-   reconstructs the recorded DKEK and checks that k−1 shares do not recover its password.
-   The staged shares are removed after success. A retry in the same RAM session and volume
-   order accepts copies that already match. Reconcile any incomplete or conflicting copy in
-   custody before retrying. Finish the verified backup before putting the token into service
-   or ending the session. Filesystem IDs identify mounted volumes. Use physically separate,
-   approved media and keep each share with its assigned custodian.
+   The command refuses duplicate backing filesystems and overlap with the RAM or registry
+   volume. Linux ext4, XFS, VFAT and Btrfs custody filesystems are supported when their
+   identity and effective permissions can be verified. Btrfs subvolumes on one filesystem
+   count as one volume. The command checks each opened share file's effective owner and
+   mode (0600) before writing. Use physically separate approved media.
+
+   After handwritten readback, the command syncs and reads the files back. It verifies
+   reconstruction from every k-share quorum and checks that k−1 shares do not recover the
+   password. It records the successful backup in the registry before removing the RAM
+   staging. Retry in the same RAM session and holder order. Reconcile incomplete or
+   conflicting copies in custody before retrying. Finish the verified backup before putting
+   the token into service or ending the session.
 
 3. **Restore.** Retire the original physical token from service. Use the latest trusted
    registry and the independently recorded device ID. Prepare the replacement with exactly one
@@ -242,6 +264,8 @@ records.
      --share "$share1" --share "$share2" --share "$share3" --share "$share4"
    ```
 
+   For recovery from handwritten forms, substitute `--paper` for the four `--share` options.
+   Type the four fields from each form on one line as prompted, with terminal echo off.
    The step refuses foreign, duplicate and insufficient shares before import. It checks the
    recovered DKEK against the registry before writing to the replacement, checks the KCV on the
    token afterward, and records the replacement binding and original retirement. If
@@ -266,6 +290,22 @@ records.
    the pending operation. An abandoned mint also retains its domain and share-set reservation.
    A failed replacement leaves the original domain binding available for a new replacement.
    Record the physical retirement or quarantine in the private inventory before reattempting.
+
+5. **Retire an activated device after loss of its initial backup.** If the RAM staging is
+   gone and a recoverable quorum survives on custody media or the handwritten forms, use
+   restore. If no quorum survives, take the original token permanently out of service and
+   record its retirement in the private inventory. Use its reader and independently
+   recorded serial to close the unbacked attempt.
+
+   ```bash
+   ./ceremony.sh kms-dkek reconcile --registry "$registry" --device "$device" \
+     --reader "$reader" --serial "$token_serial" --disposition retire-unbacked
+   ```
+
+   The command checks the attached token's identity and accepts an original activation
+   with an explicit uncompleted backup receipt. The retirement retains the old device ID,
+   token, domain and share set in the registry. Mint a new device ID on a different token,
+   then complete and record its backup.
 
 ## 4. Verify before trusting
 Derive the akash address **from the recovered funding mnemonic** and confirm it matches the

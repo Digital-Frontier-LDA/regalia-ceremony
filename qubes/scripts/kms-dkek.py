@@ -3,6 +3,7 @@
 
 import argparse
 import fcntl
+import getpass
 import hashlib
 import importlib.util
 import itertools
@@ -13,6 +14,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import warnings
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -33,6 +35,7 @@ require = offline.require
 SCHEMA = "regalia.kms-dkek/v1"
 REGISTRY_SCHEMA = "regalia.kms-dkek-registry/v2"
 LIMIT = 16_384
+BTRFS_IOC_FS_INFO = 0x8400941F  # Linux _IOR(0x94, 31, struct btrfs_ioctl_fs_info_args)
 
 
 def hex_string(value, length):
@@ -81,12 +84,16 @@ def sync_directory(path):
 
 def registry_records(registry):
     records, pending = {}, {}
-    seen = {key: set() for key in ("domain", "prime", "token")}
+    seen = {key: set() for key in ("domain", "prime", "token", "closed_devices")}
     for path in sorted(registry.glob("*.json")):
         record = read_json(path)
         fields = {"schema", "device", "domain", "prime", "threshold", "shares", "blob", "token",
                   "replacement", "retired"}
-        require(isinstance(record, dict) and record.keys() == fields and record["schema"] == REGISTRY_SCHEMA
+        # Older draft records have no receipt. Absence is unknown, never authorization
+        # to close a verified device as unbacked.
+        require(isinstance(record, dict) and fields <= record.keys() <= fields | {"backed_up"}
+                and ("backed_up" not in record or type(record["backed_up"]) is bool)
+                and record["schema"] == REGISTRY_SCHEMA
                 and hex_string(record["device"], 32)
                 and hex_string(record["domain"], 64) and hex_string(record["prime"], 16)
                 and hex_string(record["blob"], 128) and hex_string(record["token"], 64)
@@ -99,9 +106,15 @@ def registry_records(registry):
         active = path.name == f"{device}.json"
         reserving = path.name == f"{device}.mint.json"
         abandoned = path.name == f'{device}.{record["domain"][:16]}.retired.json'
-        require(active or reserving or abandoned, "invalid trusted fleet record filename")
+        closed = path.name == f'{device}.{record["domain"][:16]}.unbacked-retired.json'
+        require(active or reserving or abandoned or closed, "invalid trusted fleet record filename")
         require(active or record["replacement"] is None, "only active records can reserve a replacement")
-        for key, values in seen.items():
+        if closed:
+            require(record.get("backed_up") is False and device not in seen["closed_devices"],
+                    "invalid retired unbacked device record")
+            seen["closed_devices"].add(device)
+        for key in ("domain", "prime", "token"):
+            values = seen[key]
             value = record[key][:16] if key == "domain" else record[key]
             require(value not in values, "shared domain, share set or token in the fleet registry")
             values.add(value)
@@ -114,6 +127,8 @@ def registry_records(registry):
         if reserving:
             pending[device] = record
     require(not records.keys() & pending.keys(), "device has both a published record and a mint reservation")
+    require(not seen["closed_devices"].intersection(records.keys() | pending.keys()),
+            "retired unbacked device ID is still active or reserved")
     return records, pending, seen
 
 
@@ -258,7 +273,7 @@ def generate(args, token, seen):
         blob = blob_path.read_bytes()
     record = {"schema": REGISTRY_SCHEMA, "device": args.device, "prime": set_prime,
               "threshold": args.threshold, "shares": args.shares, "blob": blob.hex(),
-              "token": token, "replacement": None, "retired": []}
+              "token": token, "replacement": None, "retired": [], "backed_up": False}
     password = verify_quorums(record, shares)
     require(len(password) == 8,
             "OpenSC dropped a leading-zero password byte; mint a fresh set before activation")
@@ -270,6 +285,7 @@ def generate(args, token, seen):
 
 def mint(args, records, pending, seen):
     require(args.device not in records, "device ID already has a verified domain")
+    require(args.device not in seen["closed_devices"], "retired device ID cannot be minted again")
     token = serial_digest(args.serial)
     reservation = mint_reservation(args)
     record = pending.get(args.device)
@@ -299,30 +315,124 @@ def read_staging(path, record):
     return collect(record, documents)
 
 
+def form_line(record, share):
+    index, value = share
+    return f'{record["device"]} {record["prime"]} {index} {value:016x}'
+
+
+def verify_handwritten_forms(record, shares):
+    try:
+        with open("/dev/tty", encoding="ascii") as source, open("/dev/tty", "w", encoding="ascii") as console:
+            require(source.isatty() and console.isatty(), "handwritten readback needs an offline terminal")
+            for share in shares:
+                console.write(f"Press Enter to display share {share[0]} for its holder's handwritten form. ")
+                console.flush()
+                require(source.readline(), "handwritten transcription was interrupted")
+                line = form_line(record, share)
+                console.write(f"Copy device ID, prime, share ID and value:\n{line}\nPress Enter to clear. ")
+                console.flush()
+                try:
+                    require(source.readline(), "handwritten transcription was interrupted")
+                finally:
+                    console.write("\x1b[2J\x1b[H\x1b[3J")
+                    console.flush()
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error", getpass.GetPassWarning)
+                    typed = getpass.getpass("Type the four fields back from the handwritten form: ", stream=console)
+                require(" ".join(typed.lower().split()) == line, "handwritten share readback differs")
+    except (OSError, EOFError, getpass.GetPassWarning):
+        raise offline.Refused("handwritten share readback needs an offline terminal with echo control") from None
+
+
+def read_paper_forms(record):
+    with open("/dev/tty", encoding="ascii") as source:
+        require(source.isatty(), "paper recovery needs an offline terminal")
+        lines = offline.read_hidden(source, "paper forms as DEVICE-ID PRIME SHARE-ID VALUE").splitlines()
+    documents = []
+    for line in lines:
+        fields = line.lower().split()
+        require(len(fields) == 4 and re.fullmatch(r"[0-9]{1,2}", fields[2]), "malformed paper share")
+        device, prime, index, value = fields
+        documents.append(dict(share_document(record, (int(index), 0)), device=device, prime=prime, value=value))
+    require(len(documents) == record["threshold"], "supply exactly the required quorum of handwritten forms")
+    return documents
+
+
+def filesystem_type(directory):
+    # Mount IDs identify the filesystem type of the opened descriptor through bind
+    # mounts and overmounts. They are never used as filesystem identities.
+    info = Path(f"/proc/self/fdinfo/{directory}").read_bytes()
+    mount = re.search(rb"^mnt_id:[ \t]+([0-9]+)$", info, re.MULTILINE)
+    if mount:
+        for line in Path("/proc/self/mountinfo").read_bytes().splitlines():
+            fields = line.split()
+            if fields[0] == mount[1]:
+                return fields[fields.index(b"-", 6) + 1]
+    raise offline.Refused("cannot identify the opened directory's filesystem")
+
+
 def volume_id(directory):
-    return os.fstat(directory).st_dev
+    kind = filesystem_type(directory)
+    if kind == b"btrfs":
+        # FS_INFO returns the backing filesystem UUID at offset 16, across all
+        # subvolumes. Both st_dev and statfs.f_fsid can vary by subvolume.
+        info = bytearray(1024)
+        fcntl.ioctl(directory, BTRFS_IOC_FS_INFO, info)
+        uuid = bytes(info[16:32])
+        require(any(uuid), "Btrfs did not report a backing filesystem UUID")
+        return kind, uuid
+    require(kind in (b"ext4", b"xfs", b"vfat", b"tmpfs", b"ramfs"),
+            "unsupported filesystem for custody volume identification")
+    # Each supported non-Btrfs type uses the same st_dev for all views of a
+    # mounted filesystem, including bind mounts.
+    return kind, os.fstat(directory).st_dev
+
+
+def open_directory(path, stack):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    stack.callback(os.close, fd)
+    return fd
 
 
 def media_destinations(args, stack):
-    blocked = {args.work.stat().st_dev, args.registry.stat().st_dev}
+    blocked = {volume_id(open_directory(path, stack)) for path in (args.work, args.registry)}
     volumes, destinations = set(), []
     for path in args.media:
-        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        stack.callback(os.close, fd)
+        fd = open_directory(path, stack)
         status = os.fstat(fd)
         require(status.st_uid == os.geteuid() and not status.st_mode & 0o077,
                 "custody directory must be owner-only (mode 0700)")
         volume = volume_id(fd)
         require(volume not in volumes, "multiple custody directories are on the same volume")
         require(volume not in blocked, "custody volumes must be separate from staging and the registry")
+        require(volume[0] not in (b"tmpfs", b"ramfs"), "custody shares require persistent filesystems")
         volumes.add(volume)
         # Pin the opened directory for validation, writes and readback across mount changes.
         destinations.append(Path(f"/proc/self/fd/{fd}") / f"{args.device}.dkek-share")
     return destinations
 
 
+def write_share(path, doc):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="ascii") as file:
+        try:
+            status = os.fstat(file.fileno())
+            require(stat.S_ISREG(status.st_mode) and status.st_uid == os.geteuid()
+                    and stat.S_IMODE(status.st_mode) == 0o600,
+                    "custody file must have effective mode 0600 and be owned by this user")
+        except (OSError, offline.Refused):
+            path.unlink()
+            sync_directory(path.parent)
+            raise
+        file.write(json.dumps(doc, sort_keys=True) + "\n")
+        file.flush()
+        os.fsync(file.fileno())
+    sync_directory(path.parent)
+
+
 def backup(args, record):
     stage = staged_shares(args, record)
+    require(stage.is_file(), "no RAM staging; if no custody quorum survives, retire the unbacked token")
     shares = read_staging(stage, record)
     require(len(shares) == record["shares"] == len(args.media), "supply one custody directory per share")
     documents = [share_document(record, share) for share in shares]
@@ -331,19 +441,17 @@ def backup(args, record):
         for path, doc in zip(destinations, documents):
             if path.exists() or path.is_symlink():
                 require(read_json(path, private=True) == doc, "custody destination already contains a different share")
+        verify_handwritten_forms(record, shares)
         for path, doc in zip(destinations, documents):
             if not path.exists():
-                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-                with os.fdopen(fd, "w", encoding="ascii") as file:
-                    file.write(json.dumps(doc, sort_keys=True) + "\n")
-                    file.flush()
-                    os.fsync(file.fileno())
-                sync_directory(path.parent)
+                write_share(path, doc)
         readback = [read_json(path, private=True) for path in destinations]
     require(readback == documents, "custody media readback differs from the minted shares")
     password = verify_quorums(record, collect(record, readback))
     require(domain_of(bytes.fromhex(record["blob"]), password) == record["domain"],
             "reconstructed DKEK differs from the trusted device record")
+    if record.get("backed_up") is not True:
+        write_json(active_record(args), dict(record, backed_up=True), replace=True)
     stage.unlink()
     print("Custody readback verified: every k-share quorum reconstructs and k-1 does not.")
 
@@ -361,8 +469,12 @@ def restore(args, record, seen):
     require(record["replacement"] in (None, target), "another replacement is already reserved")
     resume = record["replacement"] == target
     require(resume or target not in seen["token"], "replacement token is already assigned, reserved or retired")
-    require(len(args.share) == record["threshold"], f'exactly {record["threshold"]} distinct shares are required')
-    shares = collect(record, [read_json(path) for path in args.share])
+    if args.paper:
+        documents = read_paper_forms(record)
+    else:
+        require(len(args.share) == record["threshold"], f'exactly {record["threshold"]} distinct shares are required')
+        documents = [read_json(path) for path in args.share]
+    shares = collect(record, documents)
     require(domain_of(bytes.fromhex(record["blob"]), reconstruct(record, shares)) == record["domain"],
             "foreign or altered DKEK domain")
     if not resume:
@@ -375,7 +487,11 @@ def restore(args, record, seen):
 
 def reconcile(args, record, pending):
     target = serial_digest(args.serial)
-    reserved = record["token"] if pending else record["replacement"]
+    close_unbacked = args.disposition == "retire-unbacked"
+    if close_unbacked:
+        require(not pending and record.get("backed_up") is False and record["replacement"] is None
+                and not record["retired"], "only an activated original with no verified backup can be retired this way")
+    reserved = record["token"] if pending or close_unbacked else record["replacement"]
     require(reserved == target, "serial does not identify this device's pending target")
     status = ""
     if args.reader is not None:
@@ -394,6 +510,10 @@ def reconcile(args, record, pending):
         require(not pending, "use mint --resume with the staged shares to verify a pending mint")
         require_kcv(status, record)
         finish_restore(args, record, target)
+    elif close_unbacked:
+        path = args.registry / f'{args.device}.{record["domain"][:16]}.unbacked-retired.json'
+        move_record(active_record(args), path)
+        print("Closed the unbacked activation. Mint a new device ID on a different token.")
     elif pending:
         path = args.registry / f'{args.device}.{record["domain"][:16]}.retired.json'
         move_record(mint_reservation(args), path)
@@ -404,12 +524,32 @@ def reconcile(args, record, pending):
         print("Closed the replacement reservation. The former target is permanently reserved.")
 
 
+def registry_digest(registry):
+    files = {path.name: read_json(path) for path in registry.glob("*.json")}
+    return hashlib.sha256(b"regalia.kms-dkek-registry/v2\0" + offline.canonical(files)).hexdigest()
+
+
+def verify_registry(args, digest):
+    require(hex_string(args.root_key, 64), "the independently pinned Ed25519 root must be 64 lowercase hex")
+    record = offline.card_record_current(read_json(args.card_record), args.root_key,
+                                         offline.read_signing_state(str(args.state_dir), args.root_key))
+    require(offline.card_registry_fingerprint(record) == digest,
+            "registry fingerprint differs from the current signed card ceremony record")
+    print(f"Registry fingerprint verified against signed card record {record['sequence']}.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     steps = parser.add_subparsers(dest="step", required=True)
-    for step in ("mint", "backup", "restore", "reconcile"):
+    for step in ("mint", "backup", "restore", "reconcile", "fingerprint", "verify-registry"):
         command = steps.add_parser(step)
         command.add_argument("--registry", required=True, type=Path, help="trusted fleet record directory")
+        if step in ("fingerprint", "verify-registry"):
+            if step == "verify-registry":
+                command.add_argument("--card-record", required=True, type=Path)
+                command.add_argument("--state-dir", required=True, type=Path, help="current trusted signing state")
+                command.add_argument("--root-key", required=True, help="independently pinned Ed25519 root, 64 lowercase hex")
+            continue
         command.add_argument("--device", required=True, help="independently recorded opaque device ID (32 lowercase hex)")
         if step in ("mint", "backup"):
             command.add_argument("--work", required=True, type=Path, help="private RAM staging directory")
@@ -424,26 +564,29 @@ def main():
             command.add_argument("--media", type=Path, action="append", required=True, help="one custody directory, repeat for each share")
         elif step == "restore":
             command.add_argument("--retired-serial", required=True, help="serial of the original token, retired before restoring")
-            command.add_argument("--share", type=Path, action="append", required=True, help="one custody share path, repeat for the quorum")
+            source = command.add_mutually_exclusive_group(required=True)
+            source.add_argument("--share", type=Path, action="append", help="one custody share path, repeat for the quorum")
+            source.add_argument("--paper", action="store_true", help="type the quorum from the handwritten forms with echo off")
         else:
-            command.add_argument("--disposition", choices=("verify", "retire", "quarantine"), required=True,
-                                 help="verify an attached replacement, attest attached retirement, or attest unavailable quarantine")
+            command.add_argument("--disposition", choices=("verify", "retire", "quarantine", "retire-unbacked"),
+                                 required=True, help="verify a replacement or attest retirement or quarantine")
     args = parser.parse_args()
     os.umask(0o077)
     try:
-        require(hex_string(args.device, 32), "device ID must be 32 lowercase hex characters")
+        if args.step not in ("fingerprint", "verify-registry"):
+            require(hex_string(args.device, 32), "device ID must be 32 lowercase hex characters")
         if args.step in ("mint", "backup"):
             require(args.work.is_dir() and not args.work.stat().st_mode & 0o077,
                     "work directory must exist and be private (mode 0700)")
             offline.check_place(str(args.work))
-        else:
+        elif args.step in ("restore", "reconcile"):
             offline.check_place("/dev/shm")
-        if args.step != "backup":
+        if args.step in ("mint", "restore", "reconcile"):
             require((args.reader is None or args.reader >= 0) and re.fullmatch(r"[A-Za-z0-9]{1,64}", args.serial),
                     "invalid reader or target serial")
         if args.step == "reconcile":
             require((args.reader is None) == (args.disposition == "quarantine"),
-                    "verify and retire require an attached reader; quarantine is for an unavailable target")
+                    "verification and retirement require an attached reader; quarantine is for an unavailable target")
         if args.step == "restore":
             require(re.fullmatch(r"[A-Za-z0-9]{1,64}", args.retired_serial), "invalid retired token serial")
         if args.step == "mint":
@@ -454,7 +597,11 @@ def main():
             require(not os.fstat(directory).st_mode & 0o077, "trusted registry directory must be private (mode 0700)")
             fcntl.flock(directory, fcntl.LOCK_EX)
             records, pending, seen = registry_records(args.registry)
-            if args.step == "mint":
+            if args.step == "fingerprint":
+                print(registry_digest(args.registry))
+            elif args.step == "verify-registry":
+                verify_registry(args, registry_digest(args.registry))
+            elif args.step == "mint":
                 mint(args, records, pending, seen)
             elif args.step == "reconcile":
                 require(args.device in pending or args.device in records, "device has no entry in the registry")

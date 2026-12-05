@@ -9,8 +9,10 @@ _hermetic_os.environ["PATH"] = _hermetic_os.path.join(
 
 import hashlib
 import importlib.util
+import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -18,6 +20,8 @@ import unittest
 from argparse import Namespace
 from pathlib import Path
 from unittest.mock import patch
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 EMU = Path(__file__).resolve().parents[1]
 SCRIPTS = EMU.parent / "scripts"
@@ -77,6 +81,9 @@ class KmsDkek(unittest.TestCase):
         self.bin = self.root / "bin"
         self.media = [self.root / str(index) for index in range(6)]
         self.calls = self.root / "calls"
+        transcription = patch.object(self.kms, "verify_handwritten_forms", autospec=True)
+        self.transcription = transcription.start()
+        self.addCleanup(transcription.stop)
         for directory in [self.registry, self.work, self.bin, *self.media]:
             directory.mkdir(mode=0o700)
         self.env = dict(os.environ, CEREMONY_SIMULATE="1", CEREMONY_ALLOW_SWAP="1",
@@ -118,8 +125,10 @@ exec "$TEST_HSM_MODEL" "$@"
             (self.root / token / "card.init").write_text("label=test\ndkek_shares_required=1\nimported=1\n")
 
     def ceremony(self, step, device, args, token="TESTA", refusal=None, **extra):
-        result = subprocess.run([SCRIPTS / "ceremony.sh", "kms-dkek", step, "--registry", self.registry,
-                                 "--device", device, *args], env=self.env_for(token, **extra),
+        command = [SCRIPTS / "ceremony.sh", "kms-dkek", step, "--registry", self.registry]
+        if step not in ("fingerprint", "verify-registry"):
+            command.extend(("--device", device))
+        result = subprocess.run([*command, *args], env=self.env_for(token, **extra),
                                 capture_output=True, check=False, text=True, timeout=300)
         output = result.stdout + result.stderr
         self.assertNotIn("Share value", output)
@@ -148,13 +157,14 @@ exec "$TEST_HSM_MODEL" "$@"
             args.extend(["--reader", "0"])
         return self.ceremony("reconcile", DEVICE_A, args, token=token, **kwargs)
 
-    def record(self, *, device=DEVICE_A, token="TESTA", replacement=None):
+    def record(self, *, device=DEVICE_A, token="TESTA", replacement=None, backed_up=False):
         prime, blob, domain = (PRIME, self.blob, DKEK) if device == DEVICE_A else (
             0xE28C4E2A93CCA877, self.other_blob, OTHER_DKEK)
         return {"schema": self.kms.REGISTRY_SCHEMA, "device": device, "prime": f"{prime:016x}",
                 "threshold": 4, "shares": 6, "blob": blob.hex(),
                 "domain": hashlib.sha256(domain).hexdigest(), "token": self.kms.serial_digest(token),
-                "replacement": self.kms.serial_digest(replacement) if replacement else None, "retired": []}
+                "replacement": self.kms.serial_digest(replacement) if replacement else None,
+                "retired": [], "backed_up": backed_up}
 
     def setup_record(self, **kwargs):
         record = self.record(**kwargs)
@@ -170,8 +180,7 @@ exec "$TEST_HSM_MODEL" "$@"
         return paths
 
     def replay(self, blob, *, prime=PRIME, secret=PASSWORD):
-        directory = self.root / "replay"
-        directory.mkdir(mode=0o700)
+        directory = Path(tempfile.mkdtemp(dir=self.root, prefix="replay."))
         (directory / "blob").write_bytes(blob)
         (directory / "capture").write_text("".join(
             f"Prime : {prime:x}\nShare ID : {index}\nShare value : {value:016x}\n"
@@ -195,10 +204,16 @@ exec "$TEST_HSM_MODEL" "$@"
         self.kms.write_json(path, [self.kms.share_document(record, share) for share in fixture_shares()])
         return path
 
-    def fake_volumes(self):
+    def volume_map(self):
+        return {directory: (b"ext4", index) for index, directory in
+                enumerate([self.work, self.registry, *self.media], 1)}
+
+    def fake_volumes(self, identities=None):
         # Only the filesystem identity lookup is stubbed. All file writes, modes,
         # fsyncs and readback use the real temporary directories.
-        return patch.object(self.kms, "volume_id", side_effect=range(-1, -7, -1))
+        identities = self.volume_map() if identities is None else identities
+        return patch.object(self.kms, "volume_id",
+                            side_effect=lambda fd: identities[Path(os.readlink(f"/proc/self/fd/{fd}"))])
 
     def test_round_trip_stock_fixture(self):
         self.prepare("TESTA")
@@ -210,7 +225,9 @@ exec "$TEST_HSM_MODEL" "$@"
         self.assertTrue((self.root / "TESTA" / "dkek.active").read_bytes() == DKEK)
         with self.fake_volumes():
             self.kms.backup(self.backup_args(), record)
+        self.transcription.assert_called_once_with(record, fixture_shares())
         self.assertFalse(any(self.work.iterdir()))
+        self.assertTrue(json.loads((self.registry / f"{DEVICE_A}.json").read_bytes())["backed_up"])
         paths = [directory / f"{DEVICE_A}.dkek-share" for directory in self.media]
         self.assertTrue(all(path.stat().st_mode & 0o777 == 0o600 for path in paths))
         (self.root / "TESTA" / "dkek.active").unlink()
@@ -225,18 +242,98 @@ exec "$TEST_HSM_MODEL" "$@"
         self.stage(record)
         # One custody filesystem and six distinct directories. Bypass just the unrelated
         # staging-device collision so removal of the repeated-volume guard would write.
+        identities = self.volume_map()
+        identities.update(dict.fromkeys(self.media, (b"ext4", 20)))
         before = self.snapshot()
-        with patch.object(self.kms, "volume_id", return_value=-1), self.assertRaises(self.kms.offline.Refused):
+        with self.fake_volumes(identities), self.assertRaises(self.kms.offline.Refused):
             self.kms.backup(self.backup_args(), record)
         self.assertEqual(self.snapshot(), before)
 
-    def test_shared_actual_staging_volume_rejected(self):
+    def test_staging_and_registry_collisions_with_other_volumes_distinct(self):
         record = self.setup_record()
         self.stage(record)
         before = self.snapshot()
-        with self.assertRaises(self.kms.offline.Refused):
+        for directory in (self.work, self.registry):
+            identities = self.volume_map()
+            identities[self.media[-1]] = identities[directory]
+            with self.subTest(directory=directory.name), self.fake_volumes(identities), \
+                    self.assertRaises(self.kms.offline.Refused):
+                self.kms.backup(self.backup_args(), record)
+            self.assertEqual(self.snapshot(), before)
+
+    def test_btrfs_subvolumes_share_backing_uuid_despite_distinct_st_dev(self):
+        record = self.setup_record()
+        self.stage(record)
+        identities = self.volume_map()
+        real_fstat = os.fstat
+        uuid = bytes(range(1, 17))
+        observed_devices = []
+
+        def subvolume_fstat(fd):
+            path = Path(os.readlink(f"/proc/self/fd/{fd}"))
+            status = list(real_fstat(fd))
+            if path in identities:
+                status[2] = identities[path][1]
+                if path in self.media[:2]:
+                    observed_devices.append(status[2])
+            return os.stat_result(status)
+
+        def filesystem_type(fd):
+            path = Path(os.readlink(f"/proc/self/fd/{fd}"))
+            return b"btrfs" if path in self.media[:2] else b"ext4"
+
+        def fs_info(fd, request, info):
+            self.assertEqual(request, self.kms.BTRFS_IOC_FS_INFO)
+            self.assertEqual(len(info), 1024)
+            info[16:32] = uuid
+            return 0
+
+        before = self.snapshot()
+        with (
+            patch.object(self.kms, "filesystem_type", side_effect=filesystem_type),
+            patch.object(self.kms.os, "fstat", side_effect=subvolume_fstat),
+            patch.object(self.kms.fcntl, "ioctl", side_effect=fs_info) as ioctl,
+            self.assertRaises(self.kms.offline.Refused),
+        ):
             self.kms.backup(self.backup_args(), record)
+        self.assertEqual(len(set(observed_devices)), 2)
+        self.assertEqual(ioctl.call_count, 2)
         self.assertEqual(self.snapshot(), before)
+
+    def test_effective_file_mode_and_owner_checked_before_write_and_empty_file_removed(self):
+        record = self.setup_record()
+        self.stage(record)
+        target = self.media[0] / f"{DEVICE_A}.dkek-share"
+        real_fstat, real_unlink = os.fstat, Path.unlink
+        before = self.snapshot()
+
+        for field in ("mode", "owner"):
+            empty_sizes = []
+
+            def effective_fstat(fd, field=field):
+                status = list(real_fstat(fd))
+                if Path(os.readlink(f"/proc/self/fd/{fd}")) == target:
+                    if field == "mode":
+                        status[0] |= 0o044
+                    else:
+                        status[4] = os.geteuid() + 1
+                return os.stat_result(status)
+
+            def observe_unlink(path, *args, empty_sizes=empty_sizes, **kwargs):
+                if path.resolve() == target:
+                    empty_sizes.append(path.stat().st_size)
+                return real_unlink(path, *args, **kwargs)
+
+            with (
+                self.subTest(field=field),
+                self.fake_volumes(),
+                patch.object(self.kms.os, "fstat", side_effect=effective_fstat),
+                patch.object(Path, "unlink", new=observe_unlink),
+                self.assertRaises(self.kms.offline.Refused),
+            ):
+                self.kms.backup(self.backup_args(), record)
+            self.assertEqual(empty_sizes, [0])
+            self.assertEqual(self.snapshot(), before)
 
     def test_public_custody_directory_refused_before_writes(self):
         record = self.setup_record()
@@ -271,10 +368,35 @@ exec "$TEST_HSM_MODEL" "$@"
         self.assertEqual({key: value for key, value in after.items() if not key.endswith(".dkek-share")}, before)
         self.assertEqual(sum(key.endswith(".dkek-share") for key in after), 6)
 
+    def test_failed_handwritten_readback_prevents_media_writes(self):
+        record = self.setup_record()
+        self.stage(record)
+        self.transcription.side_effect = self.kms.offline.Refused("handwritten share readback differs")
+        before = self.snapshot()
+        with self.fake_volumes(), self.assertRaises(self.kms.offline.Refused):
+            self.kms.backup(self.backup_args(), record)
+        self.transcription.assert_called_once()
+        self.assertEqual(self.snapshot(), before)
+
+    def test_paper_form_readback_uses_the_same_share_labels(self):
+        record = self.record()
+        shares = fixture_shares()[:4]
+
+        class FakeTerminal(io.StringIO):
+            def isatty(self):
+                return True
+
+        console = FakeTerminal()
+        text = "\n".join(self.kms.form_line(record, share) for share in shares)
+        with patch.object(self.kms, "open", return_value=console, create=True), \
+                patch.object(self.kms.offline, "read_hidden", return_value=text) as read:
+            self.assertEqual(self.kms.collect(record, self.kms.read_paper_forms(record)), shares)
+        read.assert_called_once()
+
     def test_restore_outer_count_stops_before_reading_media(self):
         record = self.setup_record()
         before = self.snapshot()
-        args = Namespace(serial="TESTB", retired_serial="TESTA", share=[None] * 3)
+        args = Namespace(serial="TESTB", retired_serial="TESTA", share=[None] * 3, paper=False)
         with patch.object(self.kms, "read_json") as reader, self.assertRaises(self.kms.offline.Refused):
             self.kms.restore(args, record, {"token": {record["token"]}})
         reader.assert_not_called()
@@ -350,6 +472,21 @@ exec "$TEST_HSM_MODEL" "$@"
         self.restore(paths[:4], refusal="DKEK")
         self.assertEqual(self.snapshot(), before)
 
+    def test_relabelled_values_decrypt_but_wrong_fingerprint_refuses_before_mutation(self):
+        record = dict(self.record(), blob=self.other_blob.hex())
+        self.kms.write_json(self.registry / f"{DEVICE_A}.json", record)
+        self.prepare("TESTB")
+        # The independent alternate blob decrypts with this quorum's password.
+        foreign = dict(self.record(device=DEVICE_B), prime=record["prime"])
+        paths = self.share_files(foreign)
+        for path in paths:
+            doc = json.loads(path.read_bytes())
+            doc.update(device=record["device"], domain=record["domain"])
+            path.write_text(json.dumps(doc))
+        before = self.snapshot()
+        self.restore(paths[:4], refusal="foreign or altered DKEK domain")
+        self.assertEqual(self.snapshot(), before)
+
     def test_labelled_foreign_and_duplicate_shares_fail_before_mutation(self):
         record = self.setup_record()
         self.prepare("TESTB")
@@ -374,7 +511,7 @@ exec "$TEST_HSM_MODEL" "$@"
     def test_duplicate_set_stops_without_a_reserved_domain(self):
         self.setup_record()
         self.prepare("TESTB")
-        replay = self.replay(self.blob)
+        replay = self.replay(self.other_blob)
         before = self.snapshot()
         self.mint(device=DEVICE_B, token="TESTB", TEST_REPLAY=replay, refusal="shared DKEK share set")
         self.assertEqual(self.snapshot(), dict(before, calls="create\n"))
@@ -494,6 +631,71 @@ exec "$TEST_HSM_MODEL" "$@"
         before = self.snapshot()
         self.mint(refusal="already assigned")
         self.assertEqual(self.snapshot(), before)
+
+    def test_retire_published_unbacked_token_after_ram_loss_then_mint_new_device(self):
+        self.prepare("TESTA")
+        self.prepare("TESTB")
+        self.mint(TEST_REPLAY=self.replay(self.blob))
+        active = self.registry / f"{DEVICE_A}.json"
+        record = json.loads(active.read_bytes())
+        self.assertFalse(record["backed_up"])
+        for path in self.work.iterdir():
+            path.unlink()
+        self.work = self.root / "fresh-work"
+        self.work.mkdir(mode=0o700)
+        args = ["--work", self.work]
+        for path in self.media:
+            args.extend(["--media", path])
+        before = self.snapshot()
+        self.ceremony("backup", DEVICE_A, args, refusal="no RAM staging")
+        self.assertEqual(self.snapshot(), before)
+        self.reconcile("retire-unbacked", token="TESTA")
+        self.assertFalse(active.exists())
+        [tombstone] = self.registry.glob("*.unbacked-retired.json")
+        self.assertEqual(json.loads(tombstone.read_bytes()), record)
+        _, _, seen = self.kms.registry_records(self.registry)
+        self.assertIn(record["token"], seen["token"])
+        self.assertIn(record["domain"][:16], seen["domain"])
+        self.assertIn(record["prime"], seen["prime"])
+        before = self.snapshot()
+        self.mint(token="TESTB", refusal="retired device ID")
+        self.mint(device=DEVICE_B, refusal="already assigned")
+        self.assertEqual(self.snapshot(), before)
+        self.mint(device=DEVICE_B, token="TESTB",
+                  TEST_REPLAY=self.replay(self.other_blob, prime=0xE28C4E2A93CCA877))
+
+    def test_verified_backup_cannot_be_retired_as_unbacked(self):
+        self.setup_record(backed_up=True)
+        self.prepare("TESTA", active=True)
+        before = self.snapshot()
+        self.reconcile("retire-unbacked", token="TESTA", refusal="no verified backup")
+        self.assertEqual(self.snapshot(), before)
+
+    def test_registry_recovery_copy_must_match_current_signed_card_record(self):
+        record = self.setup_record(backed_up=True)
+        digest = self.ceremony("fingerprint", DEVICE_A, []).strip()
+        card_record = json.loads((EMU / "tests/vectors/card-ceremony-record/valid.json").read_bytes())["record"]
+        private_key = Ed25519PrivateKey.from_private_bytes(b"\x42" * 32)
+        root = private_key.public_key().public_bytes_raw().hex()
+        entry = {"alg": "ed25519", "key": root}
+        ok = self.kms.offline
+        card_record.update(root_entry=entry, root_fingerprint=ok.root_fingerprint(entry), tool=ok.card_record_tool(digest))
+        signature = private_key.sign(ok.CARD_RECORD_DOMAIN + ok.canonical(card_record)).hex()
+        path = self.root / "current-card.record.json"
+        self.kms.write_json(path, {"record": card_record, "signature": signature})
+        state = self.root / "state"
+        state.mkdir(mode=0o700)
+        self.kms.write_json(state / ok.SIGNING_STATE, {"schema": ok.SCHEMA_SIGNING_STATE, "root": root})
+        ok.append_card_record_line(str(state), card_record)
+        copy = self.root / "recovery-copy"
+        shutil.copytree(self.registry, copy)
+        args = ["--card-record", path, "--state-dir", state, "--root-key", root]
+        with patch.object(self, "registry", copy):
+            self.ceremony("verify-registry", DEVICE_A, args)
+            self.kms.write_json(copy / f"{DEVICE_A}.json", dict(record, backed_up=False), replace=True)
+            before = self.snapshot()
+            self.ceremony("verify-registry", DEVICE_A, args, refusal="registry fingerprint differs")
+            self.assertEqual(self.snapshot(), before)
 
 
 if __name__ == "__main__":

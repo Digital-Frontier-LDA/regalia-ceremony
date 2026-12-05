@@ -1918,7 +1918,22 @@ def _state_dir(path):
     return path
 
 
-def card_record(sealed_path, cards_path, release_paths, state_dir, out, stream, first=False, ask=_tty_ask, now=None):
+def card_record_tool(registry_fingerprint):
+    if registry_fingerprint is None:
+        return TOOL
+    require(_HEX64.fullmatch(registry_fingerprint), "KMS DKEK registry fingerprint must be 64 lowercase hex")
+    # Record the writer's fingerprint option in its signed provenance string. The
+    # v1 card-record schema is exact and already consumed by regalia-kms.
+    return f"{TOOL} --kms-dkek-registry-sha256={registry_fingerprint}"
+
+
+def card_registry_fingerprint(record):
+    provenance = re.fullmatch(r"\S+ --kms-dkek-registry-sha256=([0-9a-f]{64})", record["tool"])
+    return provenance[1] if provenance else None
+
+
+def card_record(sealed_path, cards_path, release_paths, state_dir, out, stream, first=False, ask=_tty_ask, now=None,
+                registry_fingerprint=None):
     """Sign the next card-ceremony record with the root (the k offline shares on `stream`), as regalia-kms#403 and the
     marker agreed with regalia-kms-1e require (rc#111's writer requirements):
       * first=True (--first-card-record): the state directory holds no marker and no signing record; the marker
@@ -1992,7 +2007,7 @@ def card_record(sealed_path, cards_path, release_paths, state_dir, out, stream, 
     entry = {"alg": "ed25519", "key": root_hex}
     record = dict({k: cards[k] for k in CARD_FIELDS}, schema=SCHEMA_CARDS, event="card-ceremony", sequence=sequence, supersedes=supersedes,
                   release_key=release_from_imports(release_paths), session=secrets.token_hex(16), root_entry=entry,
-                  root_fingerprint=root_fingerprint(entry), tool=TOOL,
+                  root_fingerprint=root_fingerprint(entry), tool=card_record_tool(registry_fingerprint),
                   at=(now or datetime.datetime.now(datetime.timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ"))
     card_record_check(record)
     digest = card_record_digest(record)
@@ -2089,7 +2104,8 @@ def card_record_rebuild(sealed_path, disc_record, state_dir, out, stream, pin=No
         source = "sheet"
     entry = {"alg": "ed25519", "key": root_hex}
     stamp = (now or datetime.datetime.now(datetime.timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    record = dict(old, sequence=n + 1, supersedes=digest, session=secrets.token_hex(16), at=stamp, tool=TOOL)
+    record = dict(old, sequence=n + 1, supersedes=digest, session=secrets.token_hex(16), at=stamp,
+                  tool=card_record_tool(card_registry_fingerprint(old)))
     card_record_check(record)
     new_digest = card_record_digest(record)
     sys.stderr.write("REBUILD: card record %d (from the disc, %s-bounded) superseded by %d, the same owner keys and release key\n"
@@ -2309,6 +2325,7 @@ def main(argv=None):
     c.add_argument("--sealed", required=True)
     c.add_argument("--cards", help="the developer cards' facts: {owner_keys, ownerauth_recipients, ssh_signers} (not with --rebuild-from-disc)")
     c.add_argument("--release-import", action="append", default=[], help="a release card's import facts (developer-keys.py); twice")
+    c.add_argument("--kms-dkek-registry-sha256", help="fingerprint of the current offline KMS DKEK fleet registry")
     c.add_argument("--state-dir", required=True, help="the laptop's signing state directory, shared with manifest sign")
     c.add_argument("--out", required=True)
     c.add_argument("--first-card-record", action="store_true", help="the first: creates the state directory's marker")
@@ -2467,6 +2484,7 @@ def main(argv=None):
         elif args.command == "card-record" and args.rebuild_from_disc:
             require(not args.first_card_record, "--rebuild-from-disc and --first-card-record are different first steps: one, not both")
             require(not args.cards and not args.release_import, "--rebuild-from-disc re-signs the disc's record: no --cards, no --release-import")
+            require(not args.kms_dkek_registry_sha256, "--rebuild-from-disc preserves the disc's registry fingerprint")
             pin = None
             chained = args.chain is not None or args.tool_root is not None or args.tool_digest is not None
             # the sheet-only bound cannot refuse a rollback to an older disc copy: it is taken only when asked for by name,
@@ -2484,7 +2502,7 @@ def main(argv=None):
         elif args.command == "card-record":
             require(args.cards, "--cards is required")
             record, path, recovered = card_record(args.sealed, args.cards, args.release_import, args.state_dir, args.out, sys.stdin,
-                                                  args.first_card_record)
+                                                  args.first_card_record, registry_fingerprint=args.kms_dkek_registry_sha256)
             if recovered:
                 print("RELEASED card record %d left by the last run (it crashed after the log line): %s. Nothing new was signed; "
                       "run again to sign the next" % (record["sequence"], path))
