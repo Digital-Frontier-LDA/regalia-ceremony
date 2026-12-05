@@ -3161,7 +3161,7 @@ genesis_propose() { # genesis_propose TOOL_ROOT ARGS...: regalia-kms's propose -
 step_genesis() {
   b "Genesis — epoch 1 proposed by regalia-kms, K_A from this session's offline-keys record (regalia-ceremony#134; regalia-kms#361)"
   local dir="$WORK/genesis" record="$WORK/offline/offline-keys.record.json" sealed="$WORK/offline/offline-keys.sealed.json"
-  local typed_check card sd root_key tool_root tool_digest measurements system_pub nodes node n=0 args=() typed out rc
+  local typed_check card sd root_key tool_root tool_digest topology owner_wg_pub measurements system_pub nodes node n=0 args=() typed out rc
   [ -n "${WORK:-}" ] && [ -d "$WORK" ] || { err "no session workdir: nothing is made outside it."; return 1; }
   genesis_typed_anchor_check; typed_check=$?
   [ "$typed_check" -ne 2 ] || { err "CEREMONY_GENESIS_TYPED_ANCHOR_CHECK is 1 (the typed second channel, the default) or 0, not '${CEREMONY_GENESIS_TYPED_ANCHOR_CHECK}': nothing was proposed."; return 1; }
@@ -3190,6 +3190,16 @@ step_genesis() {
   tool_root="$(state_ask "the image's regalia-kms tree (e.g. /usr/lib/regalia-kms)" GENESIS_TOOL_ROOT)"
   tool_digest="$(state_ask "that tree's digest, from the image's build evidence (64 hex)" GENESIS_TOOL_DIGEST)"
   genesis_tool_ok "$tool_root" "$tool_digest" || return 1
+  topology="$(state_ask "the genesis topology (single-node or multi-node)" GENESIS_TOPOLOGY)"
+  case "$topology" in
+    single-node|multi-node) args=(--topology "$topology");;
+    *) err "choose single-node or multi-node: nothing was proposed."; return 1;;
+  esac
+  if [ "$topology" = single-node ]; then
+    owner_wg_pub="$(state_ask "the owner's boot-mesh WireGuard public key (64 lowercase hex)" GENESIS_OWNER_WG_PUB)"
+    [[ "$owner_wg_pub" =~ ^[0-9a-f]{64}$ ]] || { err "the owner WireGuard public key must be 64 lowercase hex: nothing was proposed."; return 1; }
+    args+=(--owner-wg-pub "$owner_wg_pub")
+  fi
   measurements="$(state_ask "the measurements document epoch 1 commits to" GENESIS_MEASUREMENTS)"
   system_pub="$(state_ask "the root's own copy of the system-phase PCR key's public half (PEM)" GENESIS_SYSTEM_PUB)"
   nodes="$(state_ask "the enrolment directory: one directory per node, each with bundle.json, keep.json and activation.json" GENESIS_NODES)"
@@ -3208,6 +3218,10 @@ step_genesis() {
   [ "$n" -gt 0 ] || { err "no node in '$nodes': nothing was proposed."; return 1; }
   [ -e "$dir" ] || ( umask 077; mkdir "$dir" ) || return 1
   out="$dir/genesis.unsigned.json"
+  info "Review the genesis topology: $topology"
+  if [ "$topology" = single-node ]; then
+    info "Review the owner WireGuard public key (hex): $owner_wg_pub"
+  fi
   info "regalia-kms checks every node, the card record and the offline-keys record, then shows epoch 1: read every field,"
   info "check the card record's sequence and digest against the sheet, then type the two owner cards' serials, as printed ON THE CARDS."
   genesis_propose "$tool_root" --root-key "$root_key" --offline-keys-record "$record" --card-record "$card" --state-dir "$sd" \

@@ -66,18 +66,15 @@ jobs:
           persist-credentials: false
 
       # test-kms-e2e-orchestrator drives regalia-kms's e2e/run.sh; with no checkout it skipped green here (#169).
-      # The repository is public, so no token is needed. Pinned to the regalia-kms main commit that
-      # qubes/scripts/vendor/regalia_kms/PINS.json names, because test_ceremony_manifest.py compares the vendored copies with
-      # this checkout. The usual rule is a main commit at least 7 days old; this one (e9df7fa1, 2026-11-16) is younger by
-      # review decision on #187 (kept for regalia-ceremony-h6e): test_genesis_record_contract.py judges the genesis record
-      # (#134) by kms's own offline_keys_record, which exists only from regalia-kms#438 (6fe15615, 2026-11-10), and FAILS
-      # (not skips) without it.
+      # Pin a public regalia-kms main commit at least 7 days old. This checkout supplies the real CLI for step g's
+      # single-node proposal contract (regalia-ceremony-kxg) and the offline-keys record consumer (#187). Its
+      # custody-manifest files match the vendored copies, as checked by test_ceremony_manifest.py.
       # It is checked out under the workspace (checkout allows no other path), then moved out of this tree:
       # test-doc-map and test-locale-ranges walk every *.md and *.sh under it.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: Digital-Frontier-LDA/regalia-kms
-          ref: e9df7fa1457a8680d50f463bc0a3a0a40147fe54
+          ref: 78b7dddfdabff60c7849e5c8b4d290b74e98a0cf
           path: ci-regalia-kms
           persist-credentials: false
       - name: Move the regalia-kms checkout out of this tree
