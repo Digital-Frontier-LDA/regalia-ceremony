@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
 """Exercise the KMS DKEK ceremony with throwaway SmartCard-HSM model tokens."""
 
+import os as _hermetic_os  # keep real cards unreachable even when the suite runs directly
+
+_hermetic_os.environ.setdefault("PCSCLITE_CSOCK_NAME", "/nonexistent/regalia-no-pcscd.comm")
+_hermetic_os.environ["PATH"] = _hermetic_os.path.join(
+    _hermetic_os.path.dirname(_hermetic_os.path.abspath(__file__)), "..", "bin") + _hermetic_os.pathsep + _hermetic_os.environ["PATH"]
+
 import hashlib
 import importlib.machinery
 import json
@@ -35,7 +41,7 @@ class KmsDkek(unittest.TestCase):
                         CEREMONY_THRESHOLD="4", CEREMONY_SHARES="6", EMU_SCHSM_OPENSC_PBE="1",
                         EMU_SCHSM_REAL="0", EMU_SCHSM_PWD_LEADING_BYTE="nonzero",
                         CEREMONY_SCRIPTS=str(SCRIPTS), TEST_HSM_MODEL=str(MODEL),
-                        PATH=f"{self.bin}:{EMU / 'bin'}:{os.environ['PATH']}")
+                        PATH=f"{self.bin}:{os.environ['PATH']}")
         self.script("pkcs15-tool", 'printf "Serial number : %s\\n" "$TEST_TOKEN"\n')
         self.script("sc-hsm-tool", """
 export EMU_SCHSM_STATE="${TEST_DEVICE_STATE:-$EMU_SCHSM_STATE}"
