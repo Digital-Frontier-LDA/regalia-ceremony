@@ -36,6 +36,12 @@ SCHEMA = "regalia.kms-dkek/v1"
 REGISTRY_SCHEMA = "regalia.kms-dkek-registry/v2"
 LIMIT = 16_384
 BTRFS_IOC_FS_INFO = 0x8400941F  # Linux _IOR(0x94, 31, struct btrfs_ioctl_fs_info_args)
+FILESYSTEM_IOCTLS = {
+    # Request, result size, identity offset and length in the Linux x86-64 ABI.
+    b"btrfs": (BTRFS_IOC_FS_INFO, 1024, 16, 16),
+    b"vfat": (0x80047213, 4, 0, 4),  # FAT_IOCTL_GET_VOLUME_ID
+    b"xfs": (0x80705864, 112, 64, 16),  # XFS_IOC_FSGEOMETRY_V1
+}
 
 
 def hex_string(value, length):
@@ -373,19 +379,26 @@ def filesystem_type(directory):
 
 def volume_id(directory):
     kind = filesystem_type(directory)
-    if kind == b"btrfs":
-        # FS_INFO returns the backing filesystem UUID at offset 16, across all
-        # subvolumes. Both st_dev and statfs.f_fsid can vary by subvolume.
-        info = bytearray(1024)
-        fcntl.ioctl(directory, BTRFS_IOC_FS_INFO, info)
-        uuid = bytes(info[16:32])
-        require(any(uuid), "Btrfs did not report a backing filesystem UUID")
-        return kind, uuid
-    require(kind in (b"ext4", b"xfs", b"vfat", b"tmpfs", b"ramfs"),
-            "unsupported filesystem for custody volume identification")
-    # Each supported non-Btrfs type uses the same st_dev for all views of a
-    # mounted filesystem, including bind mounts.
-    return kind, os.fstat(directory).st_dev
+    if kind in (b"tmpfs", b"ramfs"):
+        # RAM identities are used only for the blocked staging/registry volumes.
+        return kind, os.fstat(directory).st_dev
+    if kind == b"ext4":
+        # Linux ext4 folds the on-disk UUID into its statfs filesystem ID.
+        identity = os.fstatvfs(directory).f_fsid
+        require(identity, "ext4 did not report a filesystem ID")
+        return kind, identity
+    require(kind in FILESYSTEM_IOCTLS, "unsupported filesystem for custody volume identification")
+    # Get the backing UUID/volume ID from the filesystem. Btrfs st_dev and
+    # statfs both vary by subvolume. XFS and VFAT statfs identify the block mount.
+    request, size, offset, length = FILESYSTEM_IOCTLS[kind]
+    info = bytearray(size)
+    try:
+        fcntl.ioctl(directory, request, info)
+    except OSError:
+        raise offline.Refused("cannot read the backing filesystem identity") from None
+    identity = bytes(info[offset:offset + length])
+    require(any(identity), "the opened directory has no usable filesystem identity")
+    return kind, identity
 
 
 def open_directory(path, stack):

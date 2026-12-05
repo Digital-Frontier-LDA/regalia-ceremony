@@ -292,6 +292,8 @@ exec "$TEST_HSM_MODEL" "$@"
         with (
             patch.object(self.kms, "filesystem_type", side_effect=filesystem_type),
             patch.object(self.kms.os, "fstat", side_effect=subvolume_fstat),
+            patch.object(self.kms.os, "fstatvfs", side_effect=lambda fd: Namespace(
+                f_fsid=identities[Path(os.readlink(f"/proc/self/fd/{fd}"))][1])),
             patch.object(self.kms.fcntl, "ioctl", side_effect=fs_info) as ioctl,
             self.assertRaises(self.kms.offline.Refused),
         ):
@@ -299,6 +301,22 @@ exec "$TEST_HSM_MODEL" "$@"
         self.assertEqual(len(set(observed_devices)), 2)
         self.assertEqual(ioctl.call_count, 2)
         self.assertEqual(self.snapshot(), before)
+
+    def test_persistent_volume_identity_unavailable_refuses(self):
+        for kind in (b"vfat", b"xfs", b"btrfs"):
+            with (
+                self.subTest(kind=kind),
+                patch.object(self.kms, "filesystem_type", return_value=kind),
+                patch.object(self.kms.fcntl, "ioctl", side_effect=OSError),
+                self.assertRaises(self.kms.offline.Refused),
+            ):
+                self.kms.volume_id(9)
+        with (
+            patch.object(self.kms, "filesystem_type", return_value=b"ext4"),
+            patch.object(self.kms.os, "fstatvfs", return_value=Namespace(f_fsid=0)),
+            self.assertRaises(self.kms.offline.Refused),
+        ):
+            self.kms.volume_id(9)
 
     def test_effective_file_mode_and_owner_checked_before_write_and_empty_file_removed(self):
         record = self.setup_record()

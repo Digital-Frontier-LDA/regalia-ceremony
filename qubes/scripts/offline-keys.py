@@ -1932,7 +1932,7 @@ def card_registry_fingerprint(record):
     return provenance[1] if provenance else None
 
 
-def card_record(sealed_path, cards_path, release_paths, state_dir, out, stream, first=False, ask=_tty_ask, now=None,
+def card_record(sealed_path, cards_path, release_paths, state_dir, out, stream, first=False, ask=_tty_ask, now=None, *,
                 registry_fingerprint=None):
     """Sign the next card-ceremony record with the root (the k offline shares on `stream`), as regalia-kms#403 and the
     marker agreed with regalia-kms-1e require (rc#111's writer requirements):
