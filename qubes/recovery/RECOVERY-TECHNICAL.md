@@ -165,6 +165,66 @@ SOPS_AGE_KEY_FILE=breakglass.key bin/sops decrypt example-service:infra/ansible/
 Cloud-provider and vendor API credentials are deliberately absent from both. They rotate, and
 an archived copy would be wrong — reissue them from the provider account instead.
 
+## 3D. KMS token DKEK mint, backup and replacement
+
+Each KMS token gets a separate DKEK and a separate OpenSC Shamir password set. Use the existing
+ceremony threshold and custodians (4-of-6 by default). OpenSC's password split requires at least
+three shares. Keep the PIN custody process separate. Use the offline ceremony environment with
+swap off and keep the DKEK materials off the KMS hosts.
+
+Use one current, trusted fleet registry across mint and recovery sessions. Create its directory
+with mode 0700 on the offline registry volume. Preserve that registry and its integrity as part
+of custody. Each device record holds the encrypted `dkek.pbe` bytes, the domain fingerprint, the
+share set parameters and the hashed token binding. It contains no password shares. Obtain the
+device ID (32 lowercase hex characters) and the target token's serial from the independent private
+inventory. Keep the registry and token identifiers in private ceremony records.
+
+1. **Mint.** Prepare the fresh target under the existing hardened initialization procedure
+   (`hsm-init-hardened.sh`, retry reset off and `--dkek-shares 1`). Attach only that token and
+   check its reader and serial. The ceremony expects exactly one pending DKEK share and reads
+   back the KCV after import. It refuses registered IDs and tokens, duplicate sets and domains,
+   and targets carrying an active DKEK. Keep the same private RAM directory for mint and backup.
+
+   ```bash
+   work=$(mktemp -d /dev/shm/kms-dkek.XXXXXX)
+   ./ceremony.sh kms-dkek mint --registry "$registry" --device "$device" \
+     --work "$work" --reader "$reader" --serial "$token_serial"
+   ```
+
+2. **Back up.** Use one separately mounted, approved custody volume per share. Pass one
+   directory on each volume in the existing custodian order. Each receives only
+   `<device-id>.dkek-share` for its share of this device. The example uses six volumes.
+
+   ```bash
+   ./ceremony.sh kms-dkek backup --registry "$registry" --device "$device" --work "$work" \
+     --media "$volume1" --media "$volume2" --media "$volume3" \
+     --media "$volume4" --media "$volume5" --media "$volume6"
+   ```
+
+   The command syncs and reads back the files, verifies that every quorum of size k
+   reconstructs the recorded DKEK and checks that k−1 shares do not recover its password.
+   The staged shares are removed after success. A retry in the same RAM session and volume
+   order accepts copies that already match. Reconcile any incomplete or conflicting copy in
+   custody before retrying. Finish the verified backup before putting the token into service
+   or ending the session. Keep each share with its assigned custodian.
+
+3. **Restore.** Retire the original physical token from service. Use the latest trusted
+   registry and the independently recorded device ID. Prepare the replacement with exactly one
+   pending share as in mint. Attach only the replacement and gather exactly k shares for that
+   device. The example uses four.
+
+   ```bash
+   ./ceremony.sh kms-dkek restore --registry "$registry" --device "$device" \
+     --reader "$reader" --serial "$replacement_serial" --retired-serial "$original_serial" \
+     --share "$share1" --share "$share2" --share "$share3" --share "$share4"
+   ```
+
+   The step refuses foreign, duplicate and insufficient shares before import. It checks the
+   recovered DKEK against the registry before writing to the replacement, checks the KCV on the
+   token afterward, and records the replacement binding. If interrupted after reservation,
+   retry with the same target and shares. If a target reports a different or unavailable KCV,
+   keep it out of service. User-key recovery is a separate operation.
+
 ## 4. Verify before trusting
 Derive the akash address **from the recovered funding mnemonic** and confirm it matches the
 address recorded on the sealed custodian-contact sheet / in the seal registry. Do this OFFLINE with the

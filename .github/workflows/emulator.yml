@@ -60,6 +60,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # Keep the emulator evidence tied to the exact proposed commit.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           # This job runs code from the pull-request head (sudo run-tests.sh, docker run -v
           # "$PWD:/repo"). actions/checkout writes the job token into .git/config by default, where
           # any script in that checkout can read it. Neither job pushes.

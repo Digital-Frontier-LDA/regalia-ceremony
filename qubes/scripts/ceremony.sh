@@ -896,6 +896,30 @@ init_hsm() {
   return $rc
 }
 
+# ---- Per-device KMS DKEKs (owner ruling (e)/D3) ----------------------------------------
+# A separate entry point so a KMS DKEK session never opens the funding or PIN workflow.
+step_kms_dkek() (
+  local step="${1:-}" scheme=()
+  case "$step" in
+    ""|-h|--help)
+      python3 -Es "$HERE/kms-dkek.py" --help
+      return
+      ;;
+    mint)
+      check_scheme || return 1
+      scheme=(--threshold "$(K)" --shares "$(N)")
+      ;;
+    backup|restore) ;;
+    *) err "choose kms-dkek mint, backup or restore"; return 1;;
+  esac
+  if [ "${2:-}" != --help ] && [ "${2:-}" != -h ] && [ "${CEREMONY_SIMULATE:-}" != 1 ]; then
+    unset CEREMONY_ALLOW_NONTMPFS CEREMONY_ALLOW_SWAP
+    require_airgap_and_tools
+  fi
+  shift
+  python3 -Es "$HERE/kms-dkek.py" "$step" "$@" "${scheme[@]}"
+)
+
 step_hsm_funding() {
   b "Nitrokey HSM 2 — cold funding wallet (secp256k1, DKEK threshold backup)"
   # ── UNSUPPORTED PATH — OFF BY DEFAULT ───────────────────────────────────────────────────
@@ -3741,5 +3765,10 @@ MENU
 # Run the wizard only when executed directly; sourcing (e.g. the test harness)
 # loads the functions without starting the interactive menu.
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
-  main "$@"
+  if [ "${1:-}" = kms-dkek ]; then
+    shift
+    step_kms_dkek "$@"
+  else
+    main "$@"
+  fi
 fi
