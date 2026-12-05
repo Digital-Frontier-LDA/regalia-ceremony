@@ -5,8 +5,8 @@
 # Three cases the bead names: PASS (the record, the card record and the signing state handed over), a MISSING record and
 # FORGED records (each refused before any regalia-kms code runs). And the typed second channel for K_A
 # (CEREMONY_GENESIS_TYPED_ANCHOR_CHECK, default 1; the owner's decision is pending) and the tree-digest gate.
-# regalia-kms stands in as a tree whose deploy/baremetal/manifest.py logs its argv and writes --out: what kms itself does
-# with the record is pinned by test_genesis_record_contract.py (against kms's own code, REGALIA_KMS_GENESIS_DIR).
+# The stand-in logs argv and writes --out. The CLI contract below feeds step g's proposal to the pinned KMS checkout
+# (REGALIA_KMS_GENESIS_DIR), which also supplies the consumer for test_genesis_record_contract.py.
 export PCSCLITE_CSOCK_NAME="${PCSCLITE_CSOCK_NAME:-/nonexistent/regalia-no-pcscd.comm}"   # no real card, even run by hand (#104)
 PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")/../bin" && pwd):$PATH"   # the emulator stand-ins first, as under run-tests.sh (#104)
 set -uo pipefail
@@ -33,20 +33,28 @@ if grep -q '^AGE-SECRET-KEY-PQ-1' <<< "$(age-keygen -pq 2>/dev/null)"; then PQ=(
 mkdir -p "$T/kms/deploy/baremetal"
 : > "$T/kms/deploy/__init__.py"; : > "$T/kms/deploy/baremetal/__init__.py"
 cat > "$T/kms/deploy/baremetal/manifest.py" <<'PY'
-import json, os, sys
+import json, os, re, sys
 args = sys.argv[1:]
 with open(os.environ["GEN_PROPOSE_LOG"], "a") as f:
     f.write(json.dumps(args) + "\n")
 if os.environ.get("GEN_PROPOSE_FAIL"):
     print("manifest: REFUSED: the stand-in was asked to fail", file=sys.stderr)
     sys.exit(1)
+topology = args[args.index("--topology") + 1]
+if topology == "single-node":
+    assert args.count("--node") == 1
+    assert re.fullmatch(r"[0-9a-f]{64}", args[args.index("--owner-wg-pub") + 1])
+else:
+    assert topology == "multi-node" and args.count("--node") == 3 and "--owner-wg-pub" not in args
 with open(args[args.index("--out") + 1], "x") as f:
     f.write('{"stand-in": "genesis"}\n')
 print("UNSIGNED genesis (stand-in) written")
 PY
 KMS_DIGEST="$(python3 -Es "$SCRIPTS/offline-keys.py" tree-digest --root "$T/kms")"
-# the enrolment directory (two nodes), the measurements and the system-phase key: opaque to the step, read by kms
-for n in kms-a kms-b; do mkdir -p "$T/nodes/$n"; for f in bundle.json keep.json activation.json; do printf '{"node":"%s"}\n' "$n" > "$T/nodes/$n/$f"; done; done
+OWNER_WG_PUB="$(printf '0e%.0s' {1..32})"
+# The enrolment, measurements and system-phase public key are opaque to the step, read by kms.
+mkdir -p "$T/nodes/fixture"
+for f in bundle.json keep.json activation.json; do printf '{}\n' > "$T/nodes/fixture/$f"; done
 printf '{}\n' > "$T/measurements.json"; printf -- '-----BEGIN PUBLIC KEY-----\n-----END PUBLIC KEY-----\n' > "$T/system.pem"
 
 # the step k stand-in for the writer's terminal prompt (as test-card-record-step.sh)
@@ -107,10 +115,14 @@ PY
 run_g(){ # run_g WORK: step g in a fresh shell; GENESIS_* and CEREMONY_GENESIS_TYPED_ANCHOR_CHECK from the caller's environment
   WORKDIR="$1" CEREMONY_STATE_DIR="$1/state" GEN_PROPOSE_LOG="$1/propose.log" \
   GENESIS_TOOL_ROOT="${GENESIS_TOOL_ROOT-$T/kms}" GENESIS_TOOL_DIGEST="${GENESIS_TOOL_DIGEST-$KMS_DIGEST}" \
-  GENESIS_MEASUREMENTS="$T/measurements.json" GENESIS_SYSTEM_PUB="$T/system.pem" GENESIS_NODES="$T/nodes" bash -c '
+  GENESIS_TOPOLOGY="${GENESIS_TOPOLOGY-single-node}" GENESIS_OWNER_WG_PUB="${GENESIS_OWNER_WG_PUB-$OWNER_WG_PUB}" \
+  GENESIS_MEASUREMENTS="$T/measurements.json" GENESIS_SYSTEM_PUB="$T/system.pem" GENESIS_NODES="${GENESIS_NODES-$T/nodes}" bash -c '
     source "'"$SCRIPTS"'/ceremony.sh" >/dev/null 2>&1; trap - EXIT INT TERM
     pause(){ :; }; ask(){ return 0; }; PRINTER=""
     HERE="'"$SCRIPTS"'"; WORK="$WORKDIR"
+    if [ -n "${GENESIS_CONTRACT_CLI:-}" ]; then
+      genesis_propose() { local root="$1"; shift; python3 -IB "$GENESIS_CONTRACT_CLI" "$root" propose --genesis "$@"; }
+    fi
     step_genesis; echo "RC=$?"' 2>&1
 }
 calls(){ [ -f "$1/propose.log" ] && grep -c . "$1/propose.log" || echo 0; }
@@ -132,12 +144,17 @@ grep -q "RC=0" <<< "$out" && [ "$(calls "$W")" = 1 ] && [ -s "$W/genesis/genesis
 [ "$(arg "$W" --root-key)" = "$ROOT" ] && P "--root-key is the sealed set's root, as kms takes an Ed25519 root (bare 64 hex)" || F "--root-key: $(arg "$W" --root-key)"
 [ "$(arg "$W" --card-record)" = "$W/cards/card-record-1.record.json" ] && [ "$(arg "$W" --state-dir)" = "$W/state" ] \
   && P "--card-record is step k's newest record; --state-dir the signing state" || F "card record/state: $(arg "$W" --card-record) $(arg "$W" --state-dir)"
-[ "$(arg "$W" --node 1)" = "$T/nodes/kms-a/bundle.json" ] && [ "$(arg "$W" --node 2)" = "$T/nodes/kms-b/bundle.json" ] \
+[ "$(arg "$W" --topology)" = single-node ] && [ "$(arg "$W" --owner-wg-pub)" = "$OWNER_WG_PUB" ] \
+  && P "the selected topology and owner WireGuard public key are passed" || F "topology or owner WireGuard public key"
+review="$(sed '/manifest sign --genesis/,$d' <<< "$out")"
+grep -Fq "Review the genesis topology: single-node" <<< "$review" && grep -Fq "Review the owner WireGuard public key (hex): $OWNER_WG_PUB" <<< "$review" \
+  && P "the topology and owner WireGuard public key are shown before signing instructions" || F "owner review: $(tail -10 <<< "$out")"
+[ "$(arg "$W" --node)" = "$T/nodes/fixture/bundle.json" ] \
   && [ "$(arg "$W" --measurements)" = "$T/measurements.json" ] && [ "$(arg "$W" --system-pub)" = "$T/system.pem" ] \
   && [ "$(arg "$W" --out)" = "$W/genesis/genesis.unsigned.json" ] \
   && P "every node, the measurements, the system key and --out are passed" || F "inputs: $(head -c 400 "$W/propose.log")"
 python3 -Es -c 'import json,sys; a=json.loads(open(sys.argv[1]).readline()); i=a.index("--node"); sys.exit(0 if a[i+1:i+4]==[sys.argv[2]+"/"+f for f in ("bundle.json","keep.json","activation.json")] else 1)' \
-  "$W/propose.log" "$T/nodes/kms-a" && P "each --node is BUNDLE KEEP ACTIVATION, in that order" || F "--node triple: $(head -c 300 "$W/propose.log")"
+  "$W/propose.log" "$T/nodes/fixture" && P "each --node is BUNDLE KEEP ACTIVATION, in that order" || F "--node triple: $(head -c 300 "$W/propose.log")"
 ! grep -q "$FP" <<< "$out" && ! grep -q "$(python3 -Es -c 'import json,sys; print(json.load(open(sys.argv[1]))["record"]["anchor_policy_entry"]["key"])' "$W/offline/offline-keys.record.json")" <<< "$out" \
   && P "K_A and its fingerprint are never shown by the step (they are typed from the sheet)" || F "K_A was shown"
 grep -q "genesis proposed, UNSIGNED" <<< "$out" && grep -q "manifest sign --genesis" <<< "$out" \
@@ -145,6 +162,19 @@ grep -q "genesis proposed, UNSIGNED" <<< "$out" && grep -q "manifest sign --gene
 out="$(GENESIS_TYPED_ANCHOR="$FP" run_g "$W")"
 grep -q "RC=1" <<< "$out" && grep -q "nothing is overwritten" <<< "$out" && [ "$(calls "$W")" = 1 ] \
   && P "run again: an existing genesis is never overwritten" || F "rerun: $(tail -4 <<< "$out")"
+
+hdr "topology-specific proposal inputs"
+W="$(new_work)" || exit 1
+FP="$(anchor_fp "$W")"
+out="$(GENESIS_OWNER_WG_PUB="" GENESIS_TYPED_ANCHOR="$FP" run_g "$W")"
+grep -q '^RC=1$' <<< "$out" && grep -q 'the owner WireGuard public key must be 64 lowercase hex' <<< "$out" && [ "$(calls "$W")" = 0 ] \
+  && P "single-node refuses a missing owner WireGuard public key before invoking KMS" || F "missing public key: $(tail -5 <<< "$out")"
+mkdir "$T/multi-nodes"
+for n in a b c; do cp -R "$T/nodes/fixture" "$T/multi-nodes/$n"; done
+out="$(GENESIS_TOPOLOGY=multi-node GENESIS_NODES="$T/multi-nodes" GENESIS_TYPED_ANCHOR="$FP" run_g "$W")"
+grep -q '^RC=0$' <<< "$out" && [ "$(arg "$W" --topology)" = multi-node ] && [ -z "$(arg "$W" --owner-wg-pub)" ] \
+  && [ "$(arg "$W" --node 2)" = "$T/multi-nodes/b/bundle.json" ] \
+  && P "multi-node passes its selected topology and enrollment, with no owner WireGuard peer" || F "multi-node: $(tail -10 <<< "$out")"
 
 hdr "MISSING: no offline-keys record, nothing proposed"
 W="$(new_work)" || exit 1
@@ -242,6 +272,60 @@ rm -f -- "$W/state/regalia-signing-state.json"
 out="$(GENESIS_TYPED_ANCHOR="$(anchor_fp "$W")" run_g "$W")"
 grep -q "RC=1" <<< "$out" && grep -q "no signing state in this session" <<< "$out" && [ "$(calls "$W")" = 0 ] && P "no signing state: refused" || F "no state: $(tail -4 <<< "$out")"
 grep -q '^      g|G) step_genesis;;$' "$SCRIPTS/ceremony.sh" && grep -q '^   g) Genesis' "$SCRIPTS/ceremony.sh" && P "the menu offers step g" || F "menu: step g"
+
+hdr "step g's single-node proposal through the pinned regalia-kms CLI"
+if [ -n "${REGALIA_KMS_GENESIS_DIR:-}" ]; then
+  # The real parser and proposal receive step g's arguments unchanged. Supply only the console answers and the
+  # result of hardware enrolment, as in the upstream CLI tests. Both ceremony records are verified by the real CLI.
+  cat > "$T/genesis-contract.py" <<'PY'
+import json
+from pathlib import Path
+import sys
+from unittest.mock import patch
+
+kms_root, *args = sys.argv[1:]
+sys.path.insert(0, kms_root)
+from deploy.baremetal import manifest, measurements
+
+if args[0] == "fixtures":
+    inputs = Path(args[1])
+    vectors = json.loads((Path(kms_root) / "tests/vectors/membership-v5.json").read_text())
+    case = next(c for c in vectors["cases"] if c["name"] == "Consumers.test_the_owner_revokes_a_v5_node #1")
+    entry = case["envelope"]["manifest"]["nodes"][0]
+    del entry["state"]
+    entry["signing_key"]["key"] = entry["signing_key"].pop("public")
+    (inputs / "nodes/fixture/bundle.json").write_text(json.dumps(entry))
+    accepted = {"label": "fixture", "tpm_firmware_version": "0" * 16, "pcrs": {"7": "07" * 32},
+                "phases": {"initrd": {"11": "aa" * 32}, "system": {"11": "bb" * 32}}}
+    document = {"schema": measurements.SCHEMA, "name": "genesis-contract",
+                "nodes": {entry["node_id"]: {"accepted": [accepted]}}}
+    (inputs / "measurements.json").write_text(json.dumps(document))
+else:
+    answers = [manifest.ACKNOWLEDGEMENT % manifest.SINGLE_NODE_LIMITS_SHA256[:8], "40000001 40000002"]
+    with patch.object(manifest.keyfd, "tty_line", side_effect=answers), \
+         patch.object(manifest.enrol, "proven_entry", side_effect=lambda bundle, *_: (bundle, {"7": "07" * 32, "11": "bb" * 32})):
+        sys.exit(manifest.main(args))
+PY
+  KMS_ROOT="$(cd "$REGALIA_KMS_GENESIS_DIR" && pwd)" || exit 1
+  python3 -IB "$T/genesis-contract.py" "$KMS_ROOT" fixtures "$T" || exit 1
+  REAL_KMS_DIGEST="$(python3 -Es "$SCRIPTS/offline-keys.py" tree-digest --root "$KMS_ROOT")" || exit 1
+  W="$(new_work)" || exit 1
+  out="$(GENESIS_CONTRACT_CLI="$T/genesis-contract.py" GENESIS_TOOL_ROOT="$KMS_ROOT" GENESIS_TOOL_DIGEST="$REAL_KMS_DIGEST" \
+    GENESIS_TYPED_ANCHOR="$(anchor_fp "$W")" run_g "$W")"
+  grep -q '^RC=0$' <<< "$out" && python3 -Es -c '
+import json, sys
+with open(sys.argv[1]) as f:
+    proposal = json.load(f)
+assert proposal["epoch"] == 1 and proposal["topology"]["profile"] == "single-node"
+assert proposal["owner_wg_pub"] == sys.argv[2]
+' "$W/genesis/genesis.unsigned.json" "$OWNER_WG_PUB" \
+    && P "the real CLI writes the unsigned proposal with the selected topology and public key" \
+    || F "real KMS proposal: $(tail -20 <<< "$out")"
+elif [ "${REQUIRE_EMULATOR_DEPS:-0}" = 1 ]; then
+  F "REGALIA_KMS_GENESIS_DIR is required for the step g CLI contract"
+else
+  echo "  SKIP: set REGALIA_KMS_GENESIS_DIR to run the real step g CLI contract"
+fi
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
