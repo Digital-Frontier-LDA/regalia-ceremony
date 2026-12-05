@@ -31,9 +31,12 @@ CURRENT LIMITATIONS (2026-10-04; each item is tracked, and is removed here when 
   * Tested on the dev qube and in CI only. Software GnuPG homes stand in for the owner cards, and nothing here has
     run on the ceremony laptop or against a real card's keys (regalia-ceremony#123).
   * Step c generates the owner cards' SIG, DEC and AUT keys (ADR-0002 D30.7) and writes $WORK/cards/owner-cards.gpg.
-    ownerauth (step a) needs that public-key export and the root-signed card record from step k.
-  * Step r imports the release key (D29.2/D30) onto both release cards and supplies their import facts. The
-    touch-required release-check signature from each card (#124) and a run on real release cards (#123) are pending.
+    ownerauth (step a) refuses to make authorizations if either that public-key export or the root-signed card record
+    from step k is missing (#122).
+  * Step r imports the release key (D29.2/D30) onto both release cards and supplies their import facts. D30.6 still
+    requires hardware measurements before relying on the ceremony. Real-card ownerauth verification and release
+    import and touch measurements remain open (#123). The touch-required release-check signature from each release
+    card is still pending (#124).
   * K_A (anchor-policy, regalia-kms#361) is generated, sealed, split and backed up with the others, and its public key
     is output (ANCHOR-POLICY-ENTRY) for the genesis manifest. sign hands it only to regalia-kms's K_A signer
     (anchorpolicy approve-first, approve, approve-increment), which is in review there (regalia-kms#464): until that
@@ -43,8 +46,9 @@ CURRENT LIMITATIONS (2026-10-04; each item is tracked, and is removed here when 
     K_A comes only with a new set (generate). No ceremony has run, so no such file is in use.
   * ceremony.sh step k runs card-record with the owner-card facts from step c and both release-card import facts
     from step r. owner-cards.py writes and checks the owner-card attestation certificates. The signed record carries
-    the SHA-256 digests of their DER bytes. The writer signs the supplied facts after the operator types the displayed
-    sequence and digest prefix.
+    the SHA-256 digests of their DER bytes. The writer validates the supplied facts and records the release imports as
+    unattested. Before signing a new record, it checks the typed sequence and first eight hex digits of the digest.
+    The operator separately compares the displayed card serials and key details with the ceremony sheet.
   * A lost state directory is rebuilt with --rebuild-from-disc (regalia-kms#406). Before genesis it is bounded only by
     the sheet's values: nothing arbitrates a fork, and a root reconstructed elsewhere could sign a later record this
     laptop never sees. After genesis the chain's card_record pin bounds it, and every reader must take that pin. The
