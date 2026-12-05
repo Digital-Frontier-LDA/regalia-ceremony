@@ -29,6 +29,7 @@ PRIME = (1 << 64) - 59
 PASSWORD = bytes.fromhex("20406080a0c0e0ff")
 LEADING_ZERO_PASSWORD = b"\x00" + PASSWORD[1:]
 DKEK = bytes(range(32))
+OTHER_DKEK = DKEK[::-1]
 SALT = b"TESTSALT"
 
 
@@ -70,6 +71,7 @@ class KmsDkek(unittest.TestCase):
         spec.loader.exec_module(cls.kms)
         keyiv = fixture_keyiv(PASSWORD)
         cls.blob = fixture_blob(keyiv, DKEK + b"\x10" * 16)
+        cls.other_blob = fixture_blob(keyiv, OTHER_DKEK + b"\x10" * 16)
         cls.short_padding_blob = fixture_blob(keyiv, DKEK + b"TEST" * 3 + b"XYZ\x01")
         cls.leading_zero_blob = fixture_blob(fixture_keyiv(LEADING_ZERO_PASSWORD), DKEK + b"\x10" * 16)
 
@@ -154,9 +156,11 @@ exec "$TEST_HSM_MODEL" "$@"
         return self.ceremony("reconcile", DEVICE_A, args, token=token, **kwargs)
 
     def record(self, *, device=DEVICE_A, token="TESTA", replacement=None):
-        return {"schema": self.kms.REGISTRY_SCHEMA, "device": device, "prime": f"{PRIME:016x}",
-                "threshold": 4, "shares": 6, "blob": self.blob.hex(),
-                "domain": hashlib.sha256(DKEK).hexdigest(), "token": self.kms.serial_digest(token),
+        prime, blob, domain = (PRIME, self.blob, DKEK) if device == DEVICE_A else (
+            0xE28C4E2A93CCA877, self.other_blob, OTHER_DKEK)
+        return {"schema": self.kms.REGISTRY_SCHEMA, "device": device, "prime": f"{prime:016x}",
+                "threshold": 4, "shares": 6, "blob": blob.hex(),
+                "domain": hashlib.sha256(domain).hexdigest(), "token": self.kms.serial_digest(token),
                 "replacement": self.kms.serial_digest(replacement) if replacement else None, "retired": []}
 
     def setup_record(self, **kwargs):
@@ -241,6 +245,15 @@ exec "$TEST_HSM_MODEL" "$@"
             self.kms.backup(self.backup_args(), record)
         self.assertEqual(self.snapshot(), before)
 
+    def test_public_custody_directory_refused_before_writes(self):
+        record = self.setup_record()
+        self.stage(record)
+        self.media[-1].chmod(0o755)
+        before = self.snapshot()
+        with self.fake_volumes(), self.assertRaises(self.kms.offline.Refused):
+            self.kms.backup(self.backup_args(), record)
+        self.assertEqual(self.snapshot(), before)
+
     def test_failed_media_readback_preserves_stage(self):
         record = self.setup_record()
         stage = self.stage(record)
@@ -306,6 +319,24 @@ exec "$TEST_HSM_MODEL" "$@"
         self.prepare("TESTB")
         before = self.snapshot()
         self.mint(device=DEVICE_B, token="TESTB", refusal="already assigned")
+        self.assertEqual(self.snapshot(), before)
+
+    def test_restore_refuses_token_registered_to_another_device(self):
+        record = self.setup_record()
+        self.setup_record(device=DEVICE_B, token="TESTB")
+        self.prepare("TESTB")
+        paths = self.share_files(record)
+        before = self.snapshot()
+        self.restore(paths[:4], refusal="replacement token is already assigned")
+        self.assertEqual(self.snapshot(), before)
+
+    def test_restore_refuses_replacement_reserved_for_another_device(self):
+        record = self.setup_record()
+        self.setup_record(device=DEVICE_B, token="TESTC", replacement="TESTB")
+        self.prepare("TESTB")
+        paths = self.share_files(record)
+        before = self.snapshot()
+        self.restore(paths[:4], refusal="replacement token is already assigned")
         self.assertEqual(self.snapshot(), before)
 
     def test_relabelled_foreign_values_fail_before_mutation(self):
