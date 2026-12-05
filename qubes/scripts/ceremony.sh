@@ -909,8 +909,8 @@ step_kms_dkek() (
       check_scheme || return 1
       scheme=(--threshold "$(K)" --shares "$(N)")
       ;;
-    backup|restore) ;;
-    *) err "choose kms-dkek mint, backup or restore"; return 1;;
+    backup|restore|reconcile) ;;
+    *) err "choose kms-dkek mint, backup, restore or reconcile"; return 1;;
   esac
   if [ "${2:-}" != --help ] && [ "${2:-}" != -h ] && [ "${CEREMONY_SIMULATE:-}" != 1 ]; then
     unset CEREMONY_ALLOW_NONTMPFS CEREMONY_ALLOW_SWAP

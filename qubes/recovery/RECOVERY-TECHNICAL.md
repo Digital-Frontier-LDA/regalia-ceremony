@@ -167,23 +167,38 @@ an archived copy would be wrong — reissue them from the provider account inste
 
 ## 3D. KMS token DKEK mint, backup and replacement
 
-Each KMS token gets a separate DKEK and a separate OpenSC Shamir password set. Use the existing
-ceremony threshold and custodians (4-of-6 by default). OpenSC's password split requires at least
-three shares. Keep the PIN custody process separate. Use the offline ceremony environment with
-swap off and keep the DKEK materials off the KMS hosts.
+Each KMS token gets a separate DKEK and a separate OpenSC Shamir password set. The tool carries
+forward the ceremony's 4-of-6 default. Confirm the threshold, share count, holder assignments
+and approved media for these sets before production use. OpenSC's password split requires at
+least three shares. Keep PIN custody separate. Use the offline ceremony environment with swap
+off and keep the DKEK materials off the KMS hosts.
+
+**Before initializing either token**, confirm it is a SmartCard-HSM with firmware that reports
+the actual nonzero, eight-byte DKEK key check value (KCV) through OpenSC after import. A firmware
+version that returns all zeros, including the documented Pico HSM 6.6 case, is unsupported for
+this procedure. The shared KCV parser treats zero as missing evidence. The funding recovery
+drill can prove a domain by unwrapping its carrier key. This ceremony step has no equivalent
+proof and will leave an import with an unusable or mismatched KCV unverified. Emulator tests
+cover the OpenSC 0.27.1 protocol and these refusal cases. Qualification of specific production
+token and firmware combinations requires a separate hardware run.
 
 Use one current, trusted fleet registry across mint and recovery sessions. Create its directory
-with mode 0700 on the offline registry volume. Preserve that registry and its integrity as part
-of custody. Each device record holds the encrypted `dkek.pbe` bytes, the domain fingerprint, the
-share set parameters and the hashed token binding. It contains no password shares. Obtain the
-device ID (32 lowercase hex characters) and the target token's serial from the independent private
-inventory. Keep the registry and token identifiers in private ceremony records.
+with mode 0700 on the offline registry volume. Preserve the whole directory, including pending
+reservations and retirement records. Each record holds the encrypted `dkek.pbe` bytes, the
+domain fingerprint, the share set parameters and the hashed token binding. Keep password shares
+on their assigned media. Obtain the device ID (32 lowercase hex characters) and target serial
+from the independent private inventory. Keep the registry and identifiers in private ceremony
+records.
 
 1. **Mint.** Prepare the fresh target under the existing hardened initialization procedure
    (`hsm-init-hardened.sh`, retry reset off and `--dkek-shares 1`). Attach only that token and
    check its reader and serial. The ceremony expects exactly one pending DKEK share and reads
    back the KCV after import. It refuses registered IDs and tokens, duplicate sets and domains,
-   and targets carrying an active DKEK. Keep the same private RAM directory for mint and backup.
+   and targets carrying an active DKEK. It rejects the OpenSC leading-zero password case before
+   reserving or importing a domain. The RAM journal holds the pending shares. The registry
+   reserves the device, token, domain and set before any import. Only a verified KCV publishes
+   the active device record and enables backup. Keep the same private RAM directory for mint
+   and backup.
 
    ```bash
    work=$(mktemp -d /dev/shm/kms-dkek.XXXXXX)
@@ -191,9 +206,16 @@ inventory. Keep the registry and token identifiers in private ceremony records.
      --work "$work" --reader "$reader" --serial "$token_serial"
    ```
 
-2. **Back up.** Use one separately mounted, approved custody volume per share. Pass one
-   directory on each volume in the existing custodian order. Each receives only
-   `<device-id>.dkek-share` for its share of this device. The example uses six volumes.
+   If mint stops after reservation, run the same command with `--resume` and the same RAM
+   directory and token. It checks the staged quorum and verifies an already-installed domain
+   or completes import if the token still has one pending share. An interrupted write before
+   reservation can leave a private RAM journal. It cannot authorize backup or import.
+
+2. **Back up.** Use an owner-only directory (0700) on each approved custody volume. Pass one
+   directory per mounted filesystem in the existing custodian order. The command checks
+   filesystem device IDs before writing and refuses duplicate volume identities and the RAM
+   or registry filesystem. Each custody filesystem receives one owner-only plaintext
+   `<device-id>.dkek-share` file for this device. The example uses six volumes.
 
    ```bash
    ./ceremony.sh kms-dkek backup --registry "$registry" --device "$device" --work "$work" \
@@ -206,7 +228,8 @@ inventory. Keep the registry and token identifiers in private ceremony records.
    The staged shares are removed after success. A retry in the same RAM session and volume
    order accepts copies that already match. Reconcile any incomplete or conflicting copy in
    custody before retrying. Finish the verified backup before putting the token into service
-   or ending the session. Keep each share with its assigned custodian.
+   or ending the session. Filesystem IDs identify mounted volumes. Use physically separate,
+   approved media and keep each share with its assigned custodian.
 
 3. **Restore.** Retire the original physical token from service. Use the latest trusted
    registry and the independently recorded device ID. Prepare the replacement with exactly one
@@ -221,9 +244,28 @@ inventory. Keep the registry and token identifiers in private ceremony records.
 
    The step refuses foreign, duplicate and insufficient shares before import. It checks the
    recovered DKEK against the registry before writing to the replacement, checks the KCV on the
-   token afterward, and records the replacement binding. If interrupted after reservation,
-   retry with the same target and shares. If a target reports a different or unavailable KCV,
-   keep it out of service. User-key recovery is a separate operation.
+   token afterward, and records the replacement binding and original retirement. If
+   interrupted after reservation, retry with the same target and shares. Keep any target with
+   a different or unavailable KCV out of service. User-key recovery is a separate operation.
+
+4. **Reconcile a pending target.** For an attached replacement, run the command below with
+   `verify` to check its KCV and finalize it if it already holds the correct domain. A pending
+   mint needs `mint --resume` with its staged shares, even when the KCV matches.
+
+   ```bash
+   ./ceremony.sh kms-dkek reconcile --registry "$registry" --device "$device" \
+     --reader "$reader" --serial "$reserved_serial" --disposition verify
+   ```
+
+   Use `--disposition retire` with the reader and reserved serial after taking an attached
+   target permanently out of service. The command identifies the token and reports whether it
+   sees the expected domain, a different domain, a pending share or an unverifiable state.
+   Use `--disposition quarantine` with the reserved serial and omit the reader only when the
+   reserved target cannot be inspected and is barred from service. If it is found, keep it
+   quarantined. Either disposition permanently reserves that token's identity and releases
+   the pending operation. An abandoned mint also retains its domain and share-set reservation.
+   A failed replacement leaves the original domain binding available for a new replacement.
+   Record the physical retirement or quarantine in the private inventory before reattempting.
 
 ## 4. Verify before trusting
 Derive the akash address **from the recovered funding mnemonic** and confirm it matches the
