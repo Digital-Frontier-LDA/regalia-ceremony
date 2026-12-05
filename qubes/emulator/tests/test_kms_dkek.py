@@ -252,10 +252,12 @@ exec "$TEST_HSM_MODEL" "$@"
         stage = self.stage(record)
         original = self.kms.read_json
         docs = original(stage)
+        changed_indices = []
 
         def corrupt_readback(path, **kwargs):
             doc = original(path, **kwargs)
             if path.suffix == ".dkek-share" and doc["index"] in (1, 2):
+                changed_indices.append(doc["index"])
                 return docs[2 - doc["index"]]
             return doc
 
@@ -263,6 +265,7 @@ exec "$TEST_HSM_MODEL" "$@"
         with self.fake_volumes(), patch.object(self.kms, "read_json", side_effect=corrupt_readback), \
                 self.assertRaises(self.kms.offline.Refused):
             self.kms.backup(self.backup_args(), record)
+        self.assertEqual(changed_indices, [1, 2])
         self.assertTrue(stage.is_file())
         after = self.snapshot()
         self.assertEqual({key: value for key, value in after.items() if not key.endswith(".dkek-share")}, before)

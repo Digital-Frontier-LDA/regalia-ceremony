@@ -333,7 +333,8 @@ def backup(args, record):
                 require(read_json(path, private=True) == doc, "custody destination already contains a different share")
         for path, doc in zip(destinations, documents):
             if not path.exists():
-                with path.open("x", encoding="ascii") as file:
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                with os.fdopen(fd, "w", encoding="ascii") as file:
                     file.write(json.dumps(doc, sort_keys=True) + "\n")
                     file.flush()
                     os.fsync(file.fileno())
