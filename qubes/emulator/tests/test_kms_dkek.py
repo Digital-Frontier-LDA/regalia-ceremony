@@ -30,30 +30,24 @@ PASSWORD = bytes.fromhex("20406080a0c0e0ff")
 LEADING_ZERO_PASSWORD = b"\x00" + PASSWORD[1:]
 DKEK = bytes(range(32))
 OTHER_DKEK = DKEK[::-1]
-SALT = b"TESTSALT"
 
-
-def fixture_keyiv(password):
-    # Fixed independent fixture for the OpenSC 0.27.1 EVP_BytesToKey parameters.
-    # This reference uses hashlib for MD5 and the openssl CLI for AES. It imports
-    # neither the production codec nor the emulator's libcrypto binding.
-    previous = b""
-    blocks = []
-    for _ in range(3):
-        data = previous + password + SALT
-        for _ in range(10_000_000):
-            data = hashlib.md5(data).digest()
-        blocks.append(data)
-        previous = data
-    return b"".join(blocks)
-
-
-def fixture_blob(keyiv, plaintext):
-    ciphertext = subprocess.run(
-        ["openssl", "enc", "-aes-256-cbc", "-nopad", "-K", keyiv[:32].hex(), "-iv", keyiv[32:].hex()],
-        input=plaintext, capture_output=True, check=True, timeout=10,
-    ).stdout
-    return b"Salted__" + SALT + ciphertext
+# Independent known-answer vectors for OpenSC 0.27.1: TESTSALT, AES-256-CBC,
+# EVP_BytesToKey with 10 million MD5 iterations per digest. Generated from the
+# algorithm specification independently of the ceremony and model implementations.
+# The short-padding plaintext ends in 15 fixture bytes and 0x01. The leading-zero
+# vector uses the untrimmed eight-byte password from the create side of OpenSC.
+PBE_FIXTURE = bytes.fromhex(
+    "53616c7465645f5f5445535453414c54ca9c1daca27298d22777e858d0662ae9"
+    "a599ab02c09c0cd1a365d3036c531380fde5ad288a9997b989a1eeb793652b3e")
+OTHER_PBE_FIXTURE = bytes.fromhex(
+    "53616c7465645f5f5445535453414c549de11a9adb1c27487bfa17b1bde3f963"
+    "062758d26ef07139fdcbe6df704e554d7909ed4dc6d8d1987573f42a637bae44")
+SHORT_PADDING_FIXTURE = bytes.fromhex(
+    "53616c7465645f5f5445535453414c54ca9c1daca27298d22777e858d0662ae9"
+    "a599ab02c09c0cd1a365d3036c5313806efedb4c34f08c131179aea6e941794b")
+LEADING_ZERO_FIXTURE = bytes.fromhex(
+    "53616c7465645f5f5445535453414c5410c132a56eb29d8931cbd3b1e3c612c1"
+    "83c741af94cec792cb46c1c136532adfd1dc8cf49c0c6eaeb55e2a382e8da1df")
 
 
 def fixture_shares(secret=PASSWORD, prime=PRIME):
@@ -69,11 +63,10 @@ class KmsDkek(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("kms_dkek", SCRIPTS / "kms-dkek.py")
         cls.kms = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.kms)
-        keyiv = fixture_keyiv(PASSWORD)
-        cls.blob = fixture_blob(keyiv, DKEK + b"\x10" * 16)
-        cls.other_blob = fixture_blob(keyiv, OTHER_DKEK + b"\x10" * 16)
-        cls.short_padding_blob = fixture_blob(keyiv, DKEK + b"TEST" * 3 + b"XYZ\x01")
-        cls.leading_zero_blob = fixture_blob(fixture_keyiv(LEADING_ZERO_PASSWORD), DKEK + b"\x10" * 16)
+        cls.blob = PBE_FIXTURE
+        cls.other_blob = OTHER_PBE_FIXTURE
+        cls.short_padding_blob = SHORT_PADDING_FIXTURE
+        cls.leading_zero_blob = LEADING_ZERO_FIXTURE
 
     def setUp(self):
         ram = tempfile.TemporaryDirectory(dir="/dev/shm")
