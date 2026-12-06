@@ -16,6 +16,7 @@ import subprocess
 import tempfile
 import unittest
 import unittest.mock
+from contextlib import nullcontext
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -193,6 +194,18 @@ class Rebuild(unittest.TestCase):
         with unittest.mock.patch.object(ok.os, "rename", side_effect=OSError("power cut")):
             with self.assertRaises(OSError):
                 self.rebuild(pin=(2, self.d2))
+        sync_directory = ok._fsync_dir
+
+        def refuse_log_parent(path):
+            if os.path.realpath(path) == self.state:
+                raise OSError("rebuild log parent sync interrupted")
+            sync_directory(path)
+
+        with unittest.mock.patch.object(ok, "_fsync_dir", side_effect=refuse_log_parent):
+            with self.assertRaisesRegex(OSError, "rebuild log parent sync interrupted"):
+                self.rebuild(pin=(2, self.d2), typed=["unused"])
+        self.assertIn("card-record-3.pending.json", os.listdir(self.out))
+        self.assertNotIn("card-record-3.record.json", os.listdir(self.out))
         record, path, source = self.rebuild(pin=(2, self.d2), typed=["unused"])
         self.assertEqual((record["sequence"], os.path.basename(path), source), (3, "card-record-3.record.json", "chain"))
         self.assertEqual(self.current(path)["sequence"], 3)
@@ -202,6 +215,32 @@ class Rebuild(unittest.TestCase):
         open(os.path.join(self.out, "card-record-3.pending.json"), "w").write("{")
         with self.assertRaisesRegex(ok.Refused, "a crashed rebuild left card-record-3.pending.json in OUT: remove it by name and rebuild"):
             self.rebuild(pin=(2, self.d2))
+
+    def test_rebuild_retries_log_file_sync_before_releasing_envelope(self):
+        log = os.path.join(self.state, ok.SIGNING_RECORD)
+        real_sync = os.fsync
+
+        def refuse_rebuilt_log(fd):
+            if os.path.exists(log) and os.path.samestat(os.fstat(fd), os.stat(log)):
+                with open(log, "rb") as file:
+                    if len(file.read().splitlines()) == 2:
+                        raise OSError("rebuilt log file sync interrupted")
+            real_sync(fd)
+
+        with unittest.mock.patch.object(ok.os, "fsync", side_effect=refuse_rebuilt_log):
+            with self.assertRaisesRegex(OSError, "rebuilt log file sync interrupted"):
+                self.rebuild(pin=(2, self.d2))
+            with open(log, "rb") as file:
+                complete = file.read()
+            self.assertEqual(json.loads(complete.splitlines()[-1])["sequence"], 3)
+            with self.assertRaisesRegex(OSError, "rebuilt log file sync interrupted"):
+                self.rebuild(pin=(2, self.d2))
+            self.assertIn("card-record-3.pending.json", os.listdir(self.out))
+            self.assertNotIn("card-record-3.record.json", os.listdir(self.out))
+            with open(log, "rb") as file:
+                self.assertEqual(file.read(), complete)
+        record, path, source = self.rebuild(pin=(2, self.d2))
+        self.assertEqual((self.current(path), source), (record, "chain"))
 
     def test_the_rebuild_record_is_judged_field_by_field(self):
         """As regalia-kms's verify_rebuild (#444): a validly signed rebuild record with a bad field is still refused."""
@@ -236,15 +275,20 @@ class WhichBound(unittest.TestCase):
     """7e on #131: the sheet-only bound cannot refuse a rollback to an older disc copy, so it is never the default. A
     rebuild names --chain (after genesis) or --before-genesis, never neither and never both."""
 
-    BASE = ["card-record", "--sealed", "S", "--rebuild-from-disc", "D", "--state-dir", "E", "--out", "O"]
+    BASE = ["card-record", "--sealed", "S", "--rebuild-from-disc", "D", "--state-dir", "E", "--out", "O",
+            "--pin-dir", "P"]
     CHAIN = ["--chain", "C", "--tool-root", "T", "--tool-digest", "ab" * 32]
 
     def run_main(self, extra):
         calls, err = [], io.StringIO()
         rebuild = lambda *a, **k: (calls.append(("rebuild", a[5] if len(a) > 5 else k.get("pin"))) or ({"sequence": 2}, "O/x", "sheet"))
+        store = unittest.mock.Mock()
+        store.head.return_value = {"epoch": 1 if "--chain" in extra else 0}
         with unittest.mock.patch.object(ok, "card_record_rebuild", rebuild), \
-             unittest.mock.patch.object(ok, "chain_pin", lambda *a, **k: (calls.append(("pin",)) or (1, "ab" * 32))), \
-             unittest.mock.patch.object(ok, "root_entry_of", lambda doc: "R"), \
+             unittest.mock.patch.object(ok, "locked_kms_pin_store", return_value=nullcontext(store)), \
+             unittest.mock.patch.object(ok, "bound_kms_pin", lambda *a, **k: (calls.append(("pin",)) or (1, "ab" * 32))), \
+             unittest.mock.patch.object(ok, "sealed_root", lambda path: "R"), \
+             unittest.mock.patch.object(ok, "verify_card_record", lambda *a: {"tool": "test"}), \
              unittest.mock.patch("builtins.open", unittest.mock.mock_open(read_data="{}")), \
              unittest.mock.patch("sys.stderr", err), unittest.mock.patch("sys.stdout", io.StringIO()):
             rc = ok.main(self.BASE + extra)
