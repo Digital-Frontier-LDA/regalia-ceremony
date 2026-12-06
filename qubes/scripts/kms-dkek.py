@@ -34,7 +34,6 @@ opensc = load_sibling("dkek_codec", "hsm-dkek-encode-key.py")
 require = offline.require
 SCHEMA = "regalia.kms-dkek/v1"
 REGISTRY_SCHEMA = "regalia.kms-dkek-registry/v2"
-LIMIT = 16_384
 BTRFS_IOC_FS_INFO = 0x8400941F  # Linux _IOR(0x94, 31, struct btrfs_ioctl_fs_info_args)
 FILESYSTEM_IOCTLS = {
     # Request, result size, identity offset and length in the Linux x86-64 ABI.
@@ -48,18 +47,7 @@ def hex_string(value, length):
     return isinstance(value, str) and re.fullmatch(rf"[a-f0-9]{{{length}}}", value) is not None
 
 
-def read_json(path, *, private=False):
-    # A FIFO or device on custody media must not block or feed a stream of data.
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as file:
-        status = os.fstat(file.fileno())
-        require(stat.S_ISREG(status.st_mode), "DKEK input must be a regular file")
-        if private:
-            require(status.st_uid == os.geteuid() and not status.st_mode & 0o077,
-                    "custody share must be owner-only")
-        data = file.read(LIMIT + 1)
-    require(len(data) <= LIMIT, "oversized DKEK record")
-    return json.loads(data)
+read_json = offline.read_dkek_json
 
 
 def write_json(path, value, *, replace=False):
@@ -258,9 +246,18 @@ def staged_shares(args, record):
     return args.work / f'.{args.device}.{record["domain"][:16]}.shares.json'
 
 
-def move_record(source, destination):
-    os.rename(source, destination)
-    sync_directory(destination.parent)
+def commit_record(args, destination, record, *, source=None, replace=False):
+    files = offline.kms_registry_files(args.registry)
+    previous = offline.kms_registry_digest(files)
+    if source is not None:
+        del files[source.name]
+    files[destination.name] = record
+    offline.note_kms_registry_update(args.state_dir, previous, offline.kms_registry_digest(files))
+    if source is None:
+        write_json(destination, record, replace=replace)
+    else:
+        os.rename(source, destination)
+        sync_directory(destination.parent)
 
 
 def generate(args, token, seen):
@@ -303,15 +300,16 @@ def mint(args, records, pending, seen):
         require(domain_of(bytes.fromhex(record["blob"]), verify_quorums(record, shares)) == record["domain"],
                 "mint staging does not reproduce the reserved domain")
     else:
+        require((args.threshold, args.shares) == (4, 6), "new KMS DKEK sets must be 4-of-6")
         require(record is None, "device has a pending mint; resume or reconcile its reserved token")
         require(token not in seen["token"], "token is already assigned, reserved or retired")
         record, shares = generate(args, token, seen)
         # The private RAM journal can be orphaned before reservation. It cannot reach
         # backup or the card. The durable reservation comes before any token import.
         write_json(staged_shares(args, record), [share_document(record, share) for share in shares], replace=True)
-        write_json(reservation, record)
+        commit_record(args, reservation, record)
     import_domain(args, record, shares, resume=args.resume)
-    move_record(reservation, active_record(args))
+    commit_record(args, active_record(args), record, source=reservation)
     print("Minted and verified one token domain. Complete its custody backup before use.")
 
 
@@ -408,7 +406,7 @@ def open_directory(path, stack):
 
 
 def media_destinations(args, stack):
-    blocked = {volume_id(open_directory(path, stack)) for path in (args.work, args.registry)}
+    blocked = {volume_id(open_directory(path, stack)) for path in (args.work, os.fspath(args.registry) + "/.")}
     volumes, destinations = set(), []
     for path in args.media:
         fd = open_directory(path, stack)
@@ -464,14 +462,14 @@ def backup(args, record):
     require(domain_of(bytes.fromhex(record["blob"]), password) == record["domain"],
             "reconstructed DKEK differs from the trusted device record")
     if record.get("backed_up") is not True:
-        write_json(active_record(args), dict(record, backed_up=True), replace=True)
+        commit_record(args, active_record(args), dict(record, backed_up=True), replace=True)
     stage.unlink()
     print("Custody readback verified: every k-share quorum reconstructs and k-1 does not.")
 
 
 def finish_restore(args, record, target):
-    write_json(active_record(args), dict(record, token=target, replacement=None,
-                                         retired=[*record["retired"], record["token"]]), replace=True)
+    commit_record(args, active_record(args), dict(record, token=target, replacement=None,
+                                                 retired=[*record["retired"], record["token"]]), replace=True)
     print("Restored the original device domain and verified its KCV on the replacement.")
 
 
@@ -493,7 +491,7 @@ def restore(args, record, seen):
     if not resume:
         assert_token(args.reader, args.serial)
         require_pending(sc(args.reader))
-        write_json(active_record(args), dict(record, replacement=target), replace=True)
+        commit_record(args, active_record(args), dict(record, replacement=target), replace=True)
     import_domain(args, record, shares, resume=resume)
     finish_restore(args, record, target)
 
@@ -525,28 +523,29 @@ def reconcile(args, record, pending):
         finish_restore(args, record, target)
     elif close_unbacked:
         path = args.registry / f'{args.device}.{record["domain"][:16]}.unbacked-retired.json'
-        move_record(active_record(args), path)
+        commit_record(args, path, record, source=active_record(args))
         print("Closed the unbacked activation. Mint a new device ID on a different token.")
     elif pending:
         path = args.registry / f'{args.device}.{record["domain"][:16]}.retired.json'
-        move_record(mint_reservation(args), path)
+        commit_record(args, path, record, source=mint_reservation(args))
         print("Closed the mint reservation. Its token, domain and share set are permanently reserved.")
     else:
-        write_json(active_record(args), dict(record, replacement=None, retired=[*record["retired"], target]),
-                   replace=True)
+        commit_record(args, active_record(args), dict(record, replacement=None, retired=[*record["retired"], target]),
+                      replace=True)
         print("Closed the replacement reservation. The former target is permanently reserved.")
 
 
 def registry_digest(registry):
-    files = {path.name: read_json(path) for path in registry.glob("*.json")}
-    return hashlib.sha256(b"regalia.kms-dkek-registry/v2\0" + offline.canonical(files)).hexdigest()
+    return offline.kms_registry_digest(offline.kms_registry_files(registry))
 
 
 def verify_registry(args, digest):
     require(hex_string(args.root_key, 64), "the independently pinned Ed25519 root must be 64 lowercase hex")
-    record = offline.card_record_current(read_json(args.card_record), args.root_key,
-                                         offline.read_signing_state(str(args.state_dir), args.root_key))
-    require(offline.card_registry_fingerprint(record) == digest,
+    lines = offline.read_signing_state(args.state_dir, args.root_key)
+    record = offline.card_record_current(read_json(args.card_record), args.root_key, lines)
+    update, signed = offline.latest_kms_registry_update(lines, args.root_key)
+    require(not update or signed, "registry update is awaiting a new signed card record")
+    require(offline.card_registry_fingerprint(record) == digest and (not update or update["fingerprint"] == digest),
             "registry fingerprint differs from the current signed card ceremony record")
     print(f"Registry fingerprint verified against signed card record {record['sequence']}.")
 
@@ -564,6 +563,7 @@ def main():
                 command.add_argument("--root-key", required=True, help="independently pinned Ed25519 root, 64 lowercase hex")
             continue
         command.add_argument("--device", required=True, help="independently recorded opaque device ID (32 lowercase hex)")
+        command.add_argument("--state-dir", required=True, type=Path, help="current trusted signing state in the offline kit")
         if step in ("mint", "backup"):
             command.add_argument("--work", required=True, type=Path, help="private RAM staging directory")
         if step != "backup":
@@ -602,13 +602,8 @@ def main():
                     "verification and retirement require an attached reader; quarantine is for an unavailable target")
         if args.step == "restore":
             require(re.fullmatch(r"[A-Za-z0-9]{1,64}", args.retired_serial), "invalid retired token serial")
-        if args.step == "mint":
-            require(2 <= args.threshold <= args.shares <= 16 and args.shares >= 3,
-                    "OpenSC needs at least 3 shares and a threshold between 2 and the share count")
-        directory = os.open(args.registry, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            require(not os.fstat(directory).st_mode & 0o077, "trusted registry directory must be private (mode 0700)")
-            fcntl.flock(directory, fcntl.LOCK_EX)
+        with offline.locked_kms_registry(args.registry) as registry:
+            args.registry = registry
             records, pending, seen = registry_records(args.registry)
             if args.step == "fingerprint":
                 print(registry_digest(args.registry))
@@ -626,8 +621,6 @@ def main():
                     backup(args, record)
                 else:
                     restore(args, record, seen)
-        finally:
-            os.close(directory)
     except offline.Refused as error:
         print(f"kms-dkek: {error}", file=sys.stderr)
         return 1

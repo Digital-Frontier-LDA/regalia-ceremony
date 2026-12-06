@@ -7,17 +7,24 @@ _hermetic_os.environ.setdefault("PCSCLITE_CSOCK_NAME", "/nonexistent/regalia-no-
 _hermetic_os.environ["PATH"] = _hermetic_os.path.join(
     _hermetic_os.path.dirname(_hermetic_os.path.abspath(__file__)), "..", "bin") + _hermetic_os.pathsep + _hermetic_os.environ["PATH"]
 
+import errno
 import hashlib
 import importlib.util
 import io
 import json
 import os
+import pty
+import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import termios
+import time
 import unittest
 from argparse import Namespace
+from contextlib import redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 
@@ -77,15 +84,19 @@ class KmsDkek(unittest.TestCase):
         self.addCleanup(ram.cleanup)
         self.root = Path(ram.name)
         self.registry = self.root / "registry"
+        self.state = self.root / "state"
         self.work = self.root / "work"
         self.bin = self.root / "bin"
         self.media = [self.root / str(index) for index in range(6)]
         self.calls = self.root / "calls"
-        transcription = patch.object(self.kms, "verify_handwritten_forms", autospec=True)
-        self.transcription = transcription.start()
-        self.addCleanup(transcription.stop)
-        for directory in [self.registry, self.work, self.bin, *self.media]:
+        self.transcription_patch = patch.object(self.kms, "verify_handwritten_forms", autospec=True)
+        self.transcription = self.transcription_patch.start()
+        self.addCleanup(self.transcription_patch.stop)
+        for directory in [self.registry, self.state, self.work, self.bin, *self.media]:
             directory.mkdir(mode=0o700)
+        self.signing_key = Ed25519PrivateKey.from_private_bytes(b"\x42" * 32)
+        self.root_key = self.signing_key.public_key().public_bytes_raw().hex()
+        self.seed_signing_state(self.state)
         self.env = dict(os.environ, CEREMONY_SIMULATE="1", CEREMONY_ALLOW_SWAP="1",
                         CEREMONY_THRESHOLD="4", CEREMONY_SHARES="6", EMU_SCHSM_OPENSC_PBE="1",
                         EMU_SCHSM_REAL="0", EMU_SCHSM_PWD_LEADING_BYTE="nonzero",
@@ -127,7 +138,7 @@ exec "$TEST_HSM_MODEL" "$@"
     def ceremony(self, step, device, args, token="TESTA", refusal=None, **extra):
         command = [SCRIPTS / "ceremony.sh", "kms-dkek", step, "--registry", self.registry]
         if step not in ("fingerprint", "verify-registry"):
-            command.extend(("--device", device))
+            command.extend(("--device", device, "--state-dir", self.state))
         result = subprocess.run([*command, *args], env=self.env_for(token, **extra),
                                 capture_output=True, check=False, text=True, timeout=300)
         output = result.stdout + result.stderr
@@ -189,7 +200,7 @@ exec "$TEST_HSM_MODEL" "$@"
 
     def snapshot(self):
         # Digests give mutation evidence without putting the fixture bytes in an assertion log.
-        paths = [self.registry, self.work, *self.media, *(self.root / token for token in TEST_TOKENS)]
+        paths = [self.registry, self.state, self.work, *self.media, *(self.root / token for token in TEST_TOKENS)]
         result = {str(path.relative_to(self.root)): hashlib.sha256(path.read_bytes()).hexdigest()
                   for directory in paths for path in directory.rglob("*") if path.is_file()}
         if self.calls.exists():
@@ -197,7 +208,7 @@ exec "$TEST_HSM_MODEL" "$@"
         return result
 
     def backup_args(self):
-        return Namespace(work=self.work, registry=self.registry, device=DEVICE_A, media=self.media)
+        return Namespace(work=self.work, registry=self.registry, state_dir=self.state, device=DEVICE_A, media=self.media)
 
     def stage(self, record):
         path = self.kms.staged_shares(self.backup_args(), record)
@@ -396,6 +407,92 @@ exec "$TEST_HSM_MODEL" "$@"
         self.transcription.assert_called_once()
         self.assertEqual(self.snapshot(), before)
 
+    def drive_handwritten_backup(self, record, inputs):
+        child, terminal = pty.fork()
+        if child == 0:
+            status = 1
+            try:
+                with self.fake_volumes():
+                    self.kms.backup(self.backup_args(), record)
+                status = 0
+            except Exception as error:
+                print(error, file=sys.stderr, flush=True)
+            finally:
+                os._exit(status)
+        deadline = time.monotonic() + 90
+        transcript = bytearray()
+        pending = bytearray()
+
+        def read():
+            remaining = max(0, deadline - time.monotonic())
+            self.assertTrue(select.select([terminal], [], [], remaining)[0], "timed out waiting for the terminal")
+            try:
+                output = os.read(terminal, 4096)
+            except OSError as error:
+                if error.errno != errno.EIO:  # Linux closes a PTY master with EIO.
+                    raise
+                return False
+            transcript.extend(output)
+            pending.extend(output)
+            return bool(output)
+
+        def expect(prompt):
+            while prompt not in pending:
+                self.assertTrue(read(), "backup exited before prompting for handwritten input")
+            del pending[:pending.index(prompt) + len(prompt)]
+
+        try:
+            for typed in inputs:
+                expect(b"for its holder's handwritten form. ")
+                os.write(terminal, b"\n")
+                expect(b"Press Enter to clear. ")
+                os.write(terminal, b"\n")
+                expect(b"Type the four fields back from the handwritten form: ")
+                self.assertFalse(termios.tcgetattr(terminal)[3] & termios.ECHO)
+                os.write(terminal, typed + b"\n")
+            while read():
+                pass
+            _, status = os.waitpid(child, 0)
+            child = None
+            for typed in inputs:
+                self.assertNotIn(typed, transcript, "typed fields leaked to the terminal")
+            return os.waitstatus_to_exitcode(status), transcript
+        finally:
+            os.close(terminal)
+            if child is not None:
+                try:
+                    os.kill(child, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                os.waitpid(child, 0)
+
+    def test_real_handwritten_readback_refuses_wrong_field_and_accepts_correct_forms(self):
+        self.transcription_patch.stop()
+        record = self.setup_record()
+        stage = self.stage(record)
+        shares = fixture_shares()
+        # Extra whitespace distinguishes typed input from the displayed synthetic forms.
+        forms = [self.kms.form_line(record, share).replace(" ", "  ").encode("ascii") for share in shares]
+        index, value = shares[0]
+        wrong = self.kms.form_line(record, (index, value ^ 1)).encode("ascii")
+        before = self.snapshot()
+        status, transcript = self.drive_handwritten_backup(record, [wrong])
+        self.assertNotEqual(status, 0)
+        self.assertIn(b"handwritten share readback differs", transcript)
+        self.assertEqual(self.snapshot(), before)
+        material = self.signing_material()
+        prior = self.sign_registry(material, self.registry)
+        old_copy = self.root / "before-backup"
+        shutil.copytree(self.registry, old_copy)
+        status, transcript = self.drive_handwritten_backup(record, forms)
+        self.assertEqual(status, 0, bytes(transcript[-512:]))
+        self.assertFalse(stage.exists())
+        self.assertTrue(self.kms.read_json(self.registry / f"{DEVICE_A}.json")["backed_up"])
+        for directory, share in zip(self.media, shares):
+            self.assertEqual(self.kms.read_json(directory / f"{DEVICE_A}.dkek-share"), self.kms.share_document(record, share))
+        self.verify_copy(old_copy, prior, refusal="awaiting a new signed card record")
+        self.verify_copy(self.registry, self.sign_registry(material, self.registry))
+
     def test_paper_form_readback_uses_the_same_share_labels(self):
         record = self.record()
         shares = fixture_shares()[:4]
@@ -440,6 +537,13 @@ exec "$TEST_HSM_MODEL" "$@"
         self.prepare("TESTA")
         before = self.snapshot()
         self.mint(device=DEVICE_B, refusal="already assigned")
+        self.assertEqual(self.snapshot(), before)
+
+    def test_new_mint_refuses_a_valid_nonstandard_ceremony_quorum(self):
+        self.prepare("TESTA")
+        # 3-of-5 is valid for OpenSC and the generic ceremony but not for a new KMS set.
+        before = self.snapshot()
+        self.mint(CEREMONY_THRESHOLD="3", CEREMONY_SHARES="5", refusal="new KMS DKEK sets must be 4-of-6")
         self.assertEqual(self.snapshot(), before)
 
     def test_replacement_reserved_for_its_device(self):
@@ -550,7 +654,7 @@ exec "$TEST_HSM_MODEL" "$@"
         self.assertTrue((self.registry / f"{DEVICE_A}.mint.json").exists())
         self.assertFalse((self.registry / f"{DEVICE_A}.json").exists())
         self.assertTrue((self.root / "TESTA" / "dkek.active").is_file())
-        self.mint(resume=True)
+        self.mint(resume=True, CEREMONY_THRESHOLD="3", CEREMONY_SHARES="5")
         self.assertEqual(self.calls.read_text().splitlines(), ["create", "import"])
         self.assertFalse((self.registry / f"{DEVICE_A}.mint.json").exists())
         self.assertTrue((self.registry / f"{DEVICE_A}.json").exists())
@@ -614,7 +718,10 @@ exec "$TEST_HSM_MODEL" "$@"
                 self.subTest(disposition=disposition),
                 tempfile.TemporaryDirectory(dir=self.root) as scratch,
                 patch.object(self, "registry", Path(scratch)),
+                patch.object(self, "state", Path(scratch) / "state"),
             ):
+                self.state.mkdir(mode=0o700)
+                self.seed_signing_state(self.state)
                 record = self.setup_record(replacement="TESTB")
                 self.prepare("TESTB")
                 self.reconcile(disposition)
@@ -689,31 +796,94 @@ exec "$TEST_HSM_MODEL" "$@"
         self.reconcile("retire-unbacked", token="TESTA", refusal="no verified backup")
         self.assertEqual(self.snapshot(), before)
 
+    def seed_signing_state(self, state):
+        card_record = json.loads((EMU / "tests/vectors/card-ceremony-record/valid.json").read_bytes())["record"]
+        entry = {"alg": "ed25519", "key": self.root_key}
+        ok = self.kms.offline
+        card_record.update(root_entry=entry, root_fingerprint=ok.root_fingerprint(entry))
+        self.kms.write_json(state / ok.SIGNING_STATE, {"schema": ok.SCHEMA_SIGNING_STATE, "root": self.root_key})
+        ok.append_card_record_line(state, card_record)
+
+    def signing_material(self):
+        ok = self.kms.offline
+        out = self.root / "signed"
+        out.mkdir(mode=0o700)
+        sealed = self.root / "test-sealed.json"
+        master = b"\x57" * 32
+        shares, identifier = ok.split(master, 2, 3)
+        with patch.object(ok, "KEYS", (("root", "ed25519"),)):
+            self.kms.write_json(sealed, ok.seal(master, {"root": self.signing_key}, identifier))
+        example = json.loads((EMU / "tests/vectors/card-ceremony-record/valid.json").read_bytes())["record"]
+        cards = self.root / "test-cards.json"
+        self.kms.write_json(cards, {field: example[field] for field in ok.CARD_FIELDS})
+        release = example["release_key"]
+        imports = []
+        for index, serial in enumerate(release["cards"]):
+            fact = self.root / f"test-release-{index}.json"
+            self.kms.write_json(fact, {"schema": ok.SCHEMA_RELEASE_IMPORT, "serial": serial, "key": release["key"],
+                                       "fingerprint": release["fingerprint"], "touch": "fixed", "imported": True,
+                                       "attested": False})
+            imports.append(str(fact))
+        return str(sealed), str(cards), imports, str(out), "\n".join(shares[:2]) + "\n"
+
+    def sign_registry(self, material, registry):
+        ok = self.kms.offline
+        sealed, cards, imports, out, shares = material
+        shown = io.StringIO()
+
+        def confirm(prompt):
+            info = shown.getvalue().splitlines()
+            sequence = info[0].split()[2]
+            digest = next(line.split()[1] for line in info if line.startswith("  digest "))
+            return f"{sequence} {digest[:8]}"
+
+        with ok.locked_kms_registry(registry) as locked, redirect_stderr(shown):
+            _, path, _ = ok.card_record(sealed, cards, imports, self.state, out, io.StringIO(shares), ask=confirm,
+                                       registry_fingerprint=self.kms.registry_digest(locked))
+        return path
+
+    def verify_copy(self, copy, card, **kwargs):
+        args = ["--card-record", card, "--state-dir", self.state, "--root-key", self.root_key]
+        with patch.object(self, "registry", copy):
+            self.ceremony("verify-registry", DEVICE_A, args, **kwargs)
+
+    def assert_refresh_after_change(self, change):
+        material = self.signing_material()
+        prior = self.sign_registry(material, self.registry)
+        old_copy = self.root / "old-recovery-copy"
+        new_copy = self.root / "new-recovery-copy"
+        shutil.copytree(self.registry, old_copy)
+        self.verify_copy(old_copy, prior)
+        change()
+        self.verify_copy(old_copy, prior, refusal="awaiting a new signed card record")
+        with self.assertRaisesRegex(self.kms.offline.Refused, "must carry the latest KMS DKEK registry fingerprint"):
+            self.sign_registry(material, old_copy)
+        current = self.sign_registry(material, self.registry)
+        self.verify_copy(self.registry, current)
+        shutil.copytree(self.registry, new_copy)
+        self.verify_copy(new_copy, current)
+        self.verify_copy(old_copy, current, refusal="registry fingerprint differs")
+        self.verify_copy(old_copy, prior, refusal="not the newest")
+
+    def test_registry_fingerprint_requires_refresh_after_restore(self):
+        record = self.setup_record(backed_up=True)
+        self.prepare("TESTB")
+        paths = self.share_files(record)
+        self.assert_refresh_after_change(lambda: self.restore(paths[:4]))
+
+    def test_registry_fingerprint_requires_refresh_after_retirement_rename(self):
+        self.setup_record()
+        self.prepare("TESTA", active=True)
+        self.assert_refresh_after_change(lambda: self.reconcile("retire-unbacked", token="TESTA"))
+
     def test_registry_recovery_copy_must_match_current_signed_card_record(self):
         record = self.setup_record(backed_up=True)
-        digest = self.ceremony("fingerprint", DEVICE_A, []).strip()
-        card_record = json.loads((EMU / "tests/vectors/card-ceremony-record/valid.json").read_bytes())["record"]
-        private_key = Ed25519PrivateKey.from_private_bytes(b"\x42" * 32)
-        root = private_key.public_key().public_bytes_raw().hex()
-        entry = {"alg": "ed25519", "key": root}
-        ok = self.kms.offline
-        card_record.update(root_entry=entry, root_fingerprint=ok.root_fingerprint(entry), tool=ok.card_record_tool(digest))
-        signature = private_key.sign(ok.CARD_RECORD_DOMAIN + ok.canonical(card_record)).hex()
-        path = self.root / "current-card.record.json"
-        self.kms.write_json(path, {"record": card_record, "signature": signature})
-        state = self.root / "state"
-        state.mkdir(mode=0o700)
-        self.kms.write_json(state / ok.SIGNING_STATE, {"schema": ok.SCHEMA_SIGNING_STATE, "root": root})
-        ok.append_card_record_line(str(state), card_record)
+        current = self.sign_registry(self.signing_material(), self.registry)
         copy = self.root / "recovery-copy"
         shutil.copytree(self.registry, copy)
-        args = ["--card-record", path, "--state-dir", state, "--root-key", root]
-        with patch.object(self, "registry", copy):
-            self.ceremony("verify-registry", DEVICE_A, args)
-            self.kms.write_json(copy / f"{DEVICE_A}.json", dict(record, backed_up=False), replace=True)
-            before = self.snapshot()
-            self.ceremony("verify-registry", DEVICE_A, args, refusal="registry fingerprint differs")
-            self.assertEqual(self.snapshot(), before)
+        self.verify_copy(copy, current)
+        self.kms.write_json(copy / f"{DEVICE_A}.json", dict(record, backed_up=False), replace=True)
+        self.verify_copy(copy, current, refusal="registry fingerprint differs")
 
 
 if __name__ == "__main__":

@@ -82,10 +82,11 @@ Individual checks live under `qubes/emulator/tests/` and can be run directly.
 
 Run `ceremony.sh kms-dkek mint`, `backup`, `restore` and `reconcile` in the offline ceremony environment.
 Each token has an opaque device ID, its own DKEK and its own OpenSC Shamir password shares
-(4-of-6 by default). Backup requires a verified activation and a distinct mounted filesystem
+(4-of-6 for new sets). Backup requires a verified activation and a distinct mounted filesystem
 for each share, then verifies readback by reconstruction. Mint and restore reserve targets
 in the trusted registry before import and publish only after verifying the token's key check
-value. The recovery runbook covers supported firmware, custody media and interrupted operations.
+value. Sign a refreshed card record and verify the updated registry before replacing recovery
+copies. The runbook covers supported firmware, custody media and interrupted operations.
 [KMS token DKEK procedure](qubes/recovery/RECOVERY-TECHNICAL.md#3d-kms-token-dkek-mint-backup-and-replacement)
 
 ## Current limitations

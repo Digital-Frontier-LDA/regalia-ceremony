@@ -182,29 +182,54 @@ proof and will leave an import with an unusable or mismatched KCV unverified. Em
 cover the OpenSC 0.27.1 protocol and these refusal cases. Production firmware qualification
 is tracked in `regalia-ceremony-8xc`.
 
-Keep the primary fleet registry in a mode-0700 directory in the offline ceremony kit. After
-each completed change, preserve the whole registry, including reservations and retirements,
-in recovery copies with each custodian's approved break-glass media. The registry holds the
+Keep the primary fleet registry in a mode-0700 directory in the offline ceremony kit.
+Keep the current trusted card signing state in the kit and use it for every registry change.
+Recovery copies of the whole registry, including reservations and retirements, go with each
+custodian's approved break-glass media. The registry holds the
 encrypted `dkek.pbe` bytes, domain fingerprints, share set parameters, backup receipts and hashed
 token bindings. Keep the individual password shares on their assigned media. Obtain the device
 ID (32 lowercase hex characters) and target serial from the independent private inventory.
 
-With the registry stable, run the card ceremony with `CEREMONY_KMS_DKEK_REGISTRY` set to the
-kit's primary registry directory. Step k fingerprints the registry and signs the fingerprint in
-the card ceremony record's writer provenance (`--kms-dkek-registry-sha256=`). Verify a recovery
-copy before using it. Use the newest card ceremony record established by the verified chain
-after genesis or by the ceremony sheet before genesis, the matching current trusted signing
-state, and the independently pinned root public key.
+Enroll the primary registry in the signed card record. For step k, set
+`CEREMONY_KMS_DKEK_REGISTRY` to the kit's primary directory and continue the current signing
+state. The signed writer provenance carries the fingerprint (`--kms-dkek-registry-sha256=`).
+Once enrolled, subsequent card records must carry the pin.
+
+After each completed backup, restore or retirement, finish the change in this order.
+
+1. Update the primary registry using the corresponding command below and
+   `--state-dir "$current_signing_state"`. Each registry write records its expected
+   fingerprint in the trusted signing state before the write. Preserve the primary and
+   that state through interruptions so the operation can be resumed or reconciled.
+2. Sign the next card record against the updated primary and the same signing state.
+   Use step k or the command below with the current card facts and release-import records.
+   Supply the signing quorum on standard input and confirm the new sequence and digest
+   at the terminal. Preserve the new signed record and record its sequence and digest
+   in the ceremony evidence.
+3. Verify the updated primary against the new signed record. Verify each staged recovery
+   copy against it using the same trusted signing state and independently pinned root.
+4. Only then replace the recovery copies with the verified copies on the custodians'
+   approved break-glass media.
+
+```bash
+python3 -Es ./offline-keys.py card-record --sealed "$sealed_offline_keys" --cards "$card_facts" \
+  --release-import "$release_import_1" --release-import "$release_import_2" \
+  --kms-dkek-registry "$registry" --state-dir "$current_signing_state" --out "$ram_out"
+```
+
+Verify a recovery copy before using it. Use the latest signed card record and the
+independently established current signing state. Use the verified chain after genesis
+or the ceremony sheet before genesis to establish the signing history. Keep that live
+state available for verification even while the next record is pending.
 
 ```bash
 ./ceremony.sh kms-dkek verify-registry --registry "$recovery_copy" \
   --card-record "$current_card_record" --state-dir "$current_signing_state" --root-key "$pinned_root_key"
 ```
 
-The verifier checks the record's signature and freshness against the trusted signing state,
-then compares the signed fingerprint with the copy. A stale record or different registry
-fingerprint blocks verification. Preserve the live primary registry through an interrupted
-operation so its reservations are available for reconciliation.
+The verifier checks the record's signature and sequence against the trusted signing state,
+then compares the signed fingerprint with the copy. An unsigned registry update, a stale
+card record or a different registry fingerprint blocks verification.
 
 1. **Mint.** Prepare the fresh target under the existing hardened initialization procedure
    (`hsm-init-hardened.sh`, retry reset off and `--dkek-shares 1`). Attach only that token and
@@ -218,7 +243,7 @@ operation so its reservations are available for reconciliation.
 
    ```bash
    work=$(mktemp -d /dev/shm/kms-dkek.XXXXXX)
-   ./ceremony.sh kms-dkek mint --registry "$registry" --device "$device" \
+   ./ceremony.sh kms-dkek mint --registry "$registry" --state-dir "$current_signing_state" --device "$device" \
      --work "$work" --reader "$reader" --serial "$token_serial"
    ```
 
@@ -235,7 +260,8 @@ operation so its reservations are available for reconciliation.
    that holder's owner-only plaintext `<device-id>.dkek-share` file as well.
 
    ```bash
-   ./ceremony.sh kms-dkek backup --registry "$registry" --device "$device" --work "$work" \
+   ./ceremony.sh kms-dkek backup --registry "$registry" --state-dir "$current_signing_state" \
+     --device "$device" --work "$work" \
      --media "$volume1" --media "$volume2" --media "$volume3" \
      --media "$volume4" --media "$volume5" --media "$volume6"
    ```
@@ -250,8 +276,9 @@ operation so its reservations are available for reconciliation.
    reconstruction from every k-share quorum and checks that k−1 shares do not recover the
    password. It records the successful backup in the registry before removing the RAM
    staging. Retry in the same RAM session and holder order. Reconcile incomplete or
-   conflicting copies in custody before retrying. Finish the verified backup before putting
-   the token into service or ending the session.
+   conflicting copies in custody before retrying. Update the primary, sign and verify the
+   next card record, then replace the verified recovery copies in the order above. Finish
+   before putting the token into service or ending the session.
 
 3. **Restore.** Retire the original physical token from service. Use the latest trusted
    registry and the independently recorded device ID. Prepare the replacement with exactly one
@@ -259,7 +286,7 @@ operation so its reservations are available for reconciliation.
    device. The example uses four.
 
    ```bash
-   ./ceremony.sh kms-dkek restore --registry "$registry" --device "$device" \
+   ./ceremony.sh kms-dkek restore --registry "$registry" --state-dir "$current_signing_state" --device "$device" \
      --reader "$reader" --serial "$replacement_serial" --retired-serial "$original_serial" \
      --share "$share1" --share "$share2" --share "$share3" --share "$share4"
    ```
@@ -268,7 +295,8 @@ operation so its reservations are available for reconciliation.
    Type the four fields from each form on one line as prompted, with terminal echo off.
    The step refuses foreign, duplicate and insufficient shares before import. It checks the
    recovered DKEK against the registry before writing to the replacement, checks the KCV on the
-   token afterward, and records the replacement binding and original retirement. If
+   token afterward, and records the replacement binding and original retirement. Sign the
+   refreshed card record, verify and replace the recovery copies in the order above. If
    interrupted after reservation, retry with the same target and shares. Keep any target with
    a different or unavailable KCV out of service. User-key recovery is a separate operation.
 
@@ -277,7 +305,7 @@ operation so its reservations are available for reconciliation.
    mint needs `mint --resume` with its staged shares, even when the KCV matches.
 
    ```bash
-   ./ceremony.sh kms-dkek reconcile --registry "$registry" --device "$device" \
+   ./ceremony.sh kms-dkek reconcile --registry "$registry" --state-dir "$current_signing_state" --device "$device" \
      --reader "$reader" --serial "$reserved_serial" --disposition verify
    ```
 
@@ -290,6 +318,8 @@ operation so its reservations are available for reconciliation.
    the pending operation. An abandoned mint also retains its domain and share-set reservation.
    A failed replacement leaves the original domain binding available for a new replacement.
    Record the physical retirement or quarantine in the private inventory before reattempting.
+   After reconciliation changes the registry, sign the refreshed card record, verify and
+   replace the recovery copies in the order above.
 
 5. **Retire an activated device after loss of its initial backup.** If the RAM staging is
    gone and a recoverable quorum survives on custody media or the handwritten forms, use
@@ -298,14 +328,15 @@ operation so its reservations are available for reconciliation.
    recorded serial to close the unbacked attempt.
 
    ```bash
-   ./ceremony.sh kms-dkek reconcile --registry "$registry" --device "$device" \
+   ./ceremony.sh kms-dkek reconcile --registry "$registry" --state-dir "$current_signing_state" --device "$device" \
      --reader "$reader" --serial "$token_serial" --disposition retire-unbacked
    ```
 
    The command checks the attached token's identity and accepts an original activation
    with an explicit uncompleted backup receipt. The retirement retains the old device ID,
-   token, domain and share set in the registry. Mint a new device ID on a different token,
-   then complete and record its backup.
+   token, domain and share set in the registry. Sign the refreshed card record, verify and
+   replace the recovery copies in the order above. Mint a new device ID on a different
+   token, then complete and record its backup.
 
 ## 4. Verify before trusting
 Derive the akash address **from the recovered funding mnemonic** and confirm it matches the

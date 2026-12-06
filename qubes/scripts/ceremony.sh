@@ -3098,12 +3098,11 @@ step_owner_cards() {
 # and the digest's first 8 hex) typed at the terminal (a test stands in for the terminal here; offline-keys.py itself
 # has no test switch).
 card_record_sign() {
-  local sealed="$1" sd="$2" fact1="" fact2="" fingerprint registry_args=()
+  local sealed="$1" sd="$2" fact1="" fact2="" registry_args=()
   shift 2
   { read -r fact1; read -r fact2; } < <(rk_facts match)
   if [ -n "${CEREMONY_KMS_DKEK_REGISTRY:-}" ]; then
-    fingerprint="$(python3 -Es "$HERE/kms-dkek.py" fingerprint --registry "$CEREMONY_KMS_DKEK_REGISTRY")" || return 1
-    registry_args=(--kms-dkek-registry-sha256 "$fingerprint")
+    registry_args=(--kms-dkek-registry "$CEREMONY_KMS_DKEK_REGISTRY")
   fi
   python3 -Es "$HERE/offline-keys.py" card-record --sealed "$sealed" --cards "$WORK/cards/cards.json" \
       --release-import "$fact1" --release-import "$fact2" --state-dir "$sd" --out "$WORK/cards" \

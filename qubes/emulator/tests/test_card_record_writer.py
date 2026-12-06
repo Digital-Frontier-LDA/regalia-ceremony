@@ -168,6 +168,19 @@ class Writer(unittest.TestCase):
         with self.assertRaisesRegex(ok.Refused, "signature does not verify"):
             ok.verify_card_record(tampered, self.root)
 
+    def test_enrolled_card_writer_refuses_to_drop_registry_fingerprint(self):
+        digest = "a" * 64
+        _, path = self.sign(first=True, registry_fingerprint=digest)
+        log = os.path.join(self.state, ok.SIGNING_RECORD)
+        with open(log, "rb") as file:
+            before = file.read()
+        with self.assertRaisesRegex(ok.Refused, "must carry the latest KMS DKEK registry fingerprint"):
+            self.sign()
+        with open(log, "rb") as file:
+            self.assertEqual(file.read(), before)
+        self.assertEqual(os.listdir(self.out), [os.path.basename(path)])
+        self.assertEqual(self.sign(registry_fingerprint=digest)[0]["sequence"], 2)
+
     def test_refusals_change_nothing(self):
         with self.assertRaisesRegex(ok.Refused, "has no regalia-signing-state.json"):
             self.sign()                                          # not first, and no marker

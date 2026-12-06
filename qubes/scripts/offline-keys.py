@@ -132,6 +132,8 @@ import struct
 import subprocess
 import sys
 import time
+from contextlib import contextmanager, nullcontext
+from pathlib import Path
 
 SCHEMA_BUNDLE = "regalia.offline-keys/v1"
 SCHEMA_SEALED = "regalia.offline-keys-sealed/v1"
@@ -1704,6 +1706,39 @@ def verify_rebuild_record(document, pinned_root):
     return record
 
 
+KMS_REGISTRY_UPDATE = "kms-dkek-registry-update"
+
+
+def latest_kms_registry_update(lines, root):
+    """Return the last write-ahead entry and whether a card record has covered it."""
+    signed = False
+    for line in reversed(lines):
+        if line["kind"] in ("card-record", BASELINE_KIND):
+            signed = True
+        if line["kind"] == KMS_REGISTRY_UPDATE:
+            _exact(line, ("kind", "key", "previous", "fingerprint"), "KMS DKEK registry journal entry")
+            require(line["key"] == root and all(_HEX64.fullmatch(str(line[k])) for k in ("previous", "fingerprint")),
+                    "invalid KMS DKEK registry journal entry")
+            return line, signed
+    return None, False
+
+
+def note_kms_registry_update(state_dir, previous, fingerprint):
+    root = _signing_state_root(state_dir, _state_dir_info(state_dir))
+
+    def follows(lines, data):
+        require(card_lines_of(lines, root), "the KMS DKEK registry needs an established card signing state")
+        update, signed = latest_kms_registry_update(lines, root)
+        if update:
+            # An interrupted atomic write may have left either side of the last intent.
+            allowed = (update["fingerprint"],) if signed else (update["fingerprint"], update["previous"])
+            require(previous in allowed, "registry differs from the trusted signing state's latest registry update")
+
+    _append_line(state_dir, {"kind": KMS_REGISTRY_UPDATE, "key": root, "previous": previous,
+                             "fingerprint": fingerprint}, follows)
+    _fsync_dir(state_dir)
+
+
 def append_card_record_line(state_dir, record, now=None):
     """When the root signs a card record: one line in the laptop's root signing record (the file `manifest sign
     --state-dir` appends to), {kind, sequence, digest, key, at}, appended and synced as manifest.py's _append_record
@@ -1723,6 +1758,15 @@ def append_card_record_line(state_dir, record, now=None):
         require((record["sequence"], record["supersedes"]) == expected,
                 "this card record does not follow the signing record (sequence %d superseding %s expected, got %d superseding %s): "
                 "nothing was appended" % (expected[0], expected[1] or "nothing", record["sequence"], record["supersedes"] or "nothing"))
+        fingerprint = card_registry_fingerprint(record)
+        update, _ = latest_kms_registry_update(existing, line["key"])
+        if update:
+            require(fingerprint == update["fingerprint"],
+                    "card record must carry the latest KMS DKEK registry fingerprint")
+        elif fingerprint:
+            # Enroll before publishing the card line. Later writers must retain the pin.
+            return [{"kind": KMS_REGISTRY_UPDATE, "key": line["key"],
+                     "previous": fingerprint, "fingerprint": fingerprint}]
     return _append_line(state_dir, line, follows)
 
 
@@ -1752,8 +1796,8 @@ def _append_line(state_dir, line, follows):
         lines = _signing_record_lines(existing)
         require(all(old.get("key") == root for old in lines if isinstance(old, dict) and old.get("kind") in ("card-record", BASELINE_KIND)),
                 "the signing record holds a card-record line of another root: nothing was appended")
-        follows(lines, existing)
-        data = (json.dumps(line, sort_keys=True) + "\n").encode()
+        before = follows(lines, existing) or []
+        data = "".join(json.dumps(item, sort_keys=True) + "\n" for item in [*before, line]).encode()
         require(len(existing) + len(data) <= MAX_SIGNING_RECORD,      # or the reader would refuse the whole log (CodeRabbit)
                 "%s would pass %d bytes with this line: nothing was appended; a full log is rebuilt from the disc "
                 "(--rebuild-from-disc)" % (SIGNING_RECORD, MAX_SIGNING_RECORD))
@@ -1932,6 +1976,45 @@ def card_registry_fingerprint(record):
     return provenance[1] if provenance else None
 
 
+@contextmanager
+def locked_kms_registry(registry):
+    import fcntl
+    directory = os.open(registry, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(directory)
+        require(info.st_uid == os.geteuid() and not info.st_mode & 0o077,
+                "trusted registry directory must be owner-only (mode 0700)")
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        # Open all records relative to the locked directory, even if its path moves.
+        yield Path(f"/proc/self/fd/{directory}")
+    finally:
+        os.close(directory)
+
+
+def read_dkek_json(path, *, private=False):
+    import stat
+    limit = 16_384
+    # A FIFO or device on custody media must not block or feed a stream of data.
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as file:
+        info = os.fstat(file.fileno())
+        require(stat.S_ISREG(info.st_mode), "DKEK input must be a regular file")
+        if private:
+            require(info.st_uid == os.geteuid() and not info.st_mode & 0o077,
+                    "custody share must be owner-only")
+        data = file.read(limit + 1)
+    require(len(data) <= limit, "oversized DKEK record")
+    return json.loads(data)
+
+
+def kms_registry_files(registry):
+    return {path.name: read_dkek_json(path) for path in registry.glob("*.json")}
+
+
+def kms_registry_digest(files):
+    return hashlib.sha256(b"regalia.kms-dkek-registry/v2\0" + canonical(files)).hexdigest()
+
+
 def card_record(sealed_path, cards_path, release_paths, state_dir, out, stream, first=False, ask=_tty_ask, now=None, *,
                 registry_fingerprint=None):
     """Sign the next card-ceremony record with the root (the k offline shares on `stream`), as regalia-kms#403 and the
@@ -1961,18 +2044,26 @@ def card_record(sealed_path, cards_path, release_paths, state_dir, out, stream, 
     marker_path = os.path.join(state_dir, SIGNING_STATE)
     log_path = os.path.join(state_dir, SIGNING_RECORD)
     if first:
-        # an empty log counts as none only beside the marker (the order _append_line makes them in), and only a regular,
-        # zero-byte file: a log holding anything, a partial line included, is history and is refused here
-        empty = (os.path.lexists(log_path) and os.path.lexists(marker_path)
-                 and _stat.S_ISREG(os.lstat(log_path).st_mode) and os.lstat(log_path).st_size == 0)
-        require(not os.path.lexists(log_path) or empty, "--first-card-record is for a state directory with no signing record; "
+        # A first write may stop after creating the log or writing the enrollment entry.
+        signing_lines = []
+        can_start = not os.path.lexists(log_path)
+        if not can_start and os.path.lexists(marker_path) and _stat.S_ISREG(os.lstat(log_path).st_mode):
+            try:
+                signing_lines = read_signing_state(state_dir, root_hex)
+            except Refused:
+                pass  # An unreadable or partial log is also history.
+            else:
+                can_start = not signing_lines or (len(signing_lines) == 1 and isinstance(signing_lines[0], dict)
+                                                  and signing_lines[0].get("kind") == KMS_REGISTRY_UPDATE)
+        require(can_start, "--first-card-record is for a state directory with no signing record; "
                 "%s holds one. If the first run got as far as the log line, run again WITHOUT --first-card-record to release it"
                 % state_dir)
         if os.path.lexists(marker_path):        # only a first run that crashed after the marker, before its line, leaves this
             _marker_for(state_dir, root_hex)
         card_lines = []
     else:
-        card_lines = card_lines_of(read_signing_state(state_dir, root_hex), root_hex)    # as strictly as the reader
+        signing_lines = read_signing_state(state_dir, root_hex)
+        card_lines = card_lines_of(signing_lines, root_hex)    # as strictly as the reader
         require(card_lines, "%s has a marker but no card-record line: not a state directory this writer made" % state_dir)
     newest = card_lines[-1]["sequence"] if card_lines else 0
     for name in pending:
@@ -2001,6 +2092,10 @@ def card_record(sealed_path, cards_path, release_paths, state_dir, out, stream, 
         return record, final, True
     sequence = newest + 1
     supersedes = card_lines[-1]["digest"] if card_lines else ""
+    update, _ = latest_kms_registry_update(signing_lines, root_hex)
+    if update:
+        require(registry_fingerprint == update["fingerprint"],
+                "card record must carry the latest KMS DKEK registry fingerprint; use the current primary registry")
     with open(cards_path, "rb") as f:
         cards = json.loads(f.read(1 << 20))
     _exact(cards, CARD_FIELDS, "--cards")
@@ -2325,7 +2420,7 @@ def main(argv=None):
     c.add_argument("--sealed", required=True)
     c.add_argument("--cards", help="the developer cards' facts: {owner_keys, ownerauth_recipients, ssh_signers} (not with --rebuild-from-disc)")
     c.add_argument("--release-import", action="append", default=[], help="a release card's import facts (developer-keys.py); twice")
-    c.add_argument("--kms-dkek-registry-sha256", help="fingerprint of the current offline KMS DKEK fleet registry")
+    c.add_argument("--kms-dkek-registry", type=Path, help="current primary offline KMS DKEK registry to fingerprint and sign")
     c.add_argument("--state-dir", required=True, help="the laptop's signing state directory, shared with manifest sign")
     c.add_argument("--out", required=True)
     c.add_argument("--first-card-record", action="store_true", help="the first: creates the state directory's marker")
@@ -2484,7 +2579,7 @@ def main(argv=None):
         elif args.command == "card-record" and args.rebuild_from_disc:
             require(not args.first_card_record, "--rebuild-from-disc and --first-card-record are different first steps: one, not both")
             require(not args.cards and not args.release_import, "--rebuild-from-disc re-signs the disc's record: no --cards, no --release-import")
-            require(not args.kms_dkek_registry_sha256, "--rebuild-from-disc preserves the disc's registry fingerprint")
+            require(not args.kms_dkek_registry, "--rebuild-from-disc preserves the disc's registry fingerprint")
             pin = None
             chained = args.chain is not None or args.tool_root is not None or args.tool_digest is not None
             # the sheet-only bound cannot refuse a rollback to an older disc copy: it is taken only when asked for by name,
@@ -2501,8 +2596,11 @@ def main(argv=None):
                   "baseline and the rebuild record" % (source, record["sequence"] - 1, record["sequence"], path, args.state_dir))
         elif args.command == "card-record":
             require(args.cards, "--cards is required")
-            record, path, recovered = card_record(args.sealed, args.cards, args.release_import, args.state_dir, args.out, sys.stdin,
-                                                  args.first_card_record, registry_fingerprint=args.kms_dkek_registry_sha256)
+            lock = locked_kms_registry(args.kms_dkek_registry) if args.kms_dkek_registry else nullcontext()
+            with lock as registry:
+                fingerprint = kms_registry_digest(kms_registry_files(registry)) if registry is not None else None
+                record, path, recovered = card_record(args.sealed, args.cards, args.release_import, args.state_dir, args.out,
+                                                      sys.stdin, args.first_card_record, registry_fingerprint=fingerprint)
             if recovered:
                 print("RELEASED card record %d left by the last run (it crashed after the log line): %s. Nothing new was signed; "
                       "run again to sign the next" % (record["sequence"], path))
