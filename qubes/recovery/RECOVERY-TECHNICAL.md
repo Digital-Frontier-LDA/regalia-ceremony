@@ -190,19 +190,23 @@ encrypted `dkek.pbe` bytes, domain fingerprints, share set parameters, backup re
 token bindings. Keep the individual password shares on their assigned media. Obtain the device
 ID (32 lowercase hex characters) and target serial from the independent private inventory.
 
-Enroll the primary registry in the signed card record. For step k, set
-`CEREMONY_KMS_DKEK_REGISTRY` to the kit's primary directory and continue the current signing
-state. The signed writer provenance carries the fingerprint (`--kms-dkek-registry-sha256=`).
-Once enrolled, subsequent card records must carry the pin.
+Before the first registry operation, enroll the primary using the direct signer below
+with the kit's trusted signing state. If this is the first card record, add
+`--first-card-record` to establish that state. The signed writer provenance carries the
+fingerprint (`--kms-dkek-registry-sha256=`). Once enrolled, use the direct signer with the
+same kit state for subsequent card records.
 
 After each completed backup, restore or retirement, finish the change in this order.
 
 1. Update the primary registry using the corresponding command below and
    `--state-dir "$current_signing_state"`. Each registry write records its expected
-   fingerprint in the trusted signing state before the write. Preserve the primary and
-   that state through interruptions so the operation can be resumed or reconciled.
+   fingerprint in the trusted signing state before publication. Use the same primary and
+   signing state for retries. Before touching a token or outputting shares, the tool checks
+   the primary against the latest journal fingerprint. If the primary still holds the exact
+   staged write named by an interrupted journal update, the tool completes that write
+   and asks you to retry. Keep the primary and its staged write intact through interruptions.
 2. Sign the next card record against the updated primary and the same signing state.
-   Use step k or the command below with the current card facts and release-import records.
+   Use the command below with the current card facts and release-import records.
    Supply the signing quorum on standard input and confirm the new sequence and digest
    at the terminal. Preserve the new signed record and record its sequence and digest
    in the ceremony evidence.
@@ -218,9 +222,8 @@ python3 -Es ./offline-keys.py card-record --sealed "$sealed_offline_keys" --card
 ```
 
 Verify a recovery copy before using it. Use the latest signed card record and the
-independently established current signing state. Use the verified chain after genesis
-or the ceremony sheet before genesis to establish the signing history. Keep that live
-state available for verification even while the next record is pending.
+independently established current signing state. Keep that live state available for
+verification even while the next record is pending.
 
 ```bash
 ./ceremony.sh kms-dkek verify-registry --registry "$recovery_copy" \

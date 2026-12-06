@@ -34,6 +34,7 @@ opensc = load_sibling("dkek_codec", "hsm-dkek-encode-key.py")
 require = offline.require
 SCHEMA = "regalia.kms-dkek/v1"
 REGISTRY_SCHEMA = "regalia.kms-dkek-registry/v2"
+REGISTRY_UPDATE = ".kms-dkek-update"
 BTRFS_IOC_FS_INFO = 0x8400941F  # Linux _IOR(0x94, 31, struct btrfs_ioctl_fs_info_args)
 FILESYSTEM_IOCTLS = {
     # Request, result size, identity offset and length in the Linux x86-64 ABI.
@@ -246,18 +247,60 @@ def staged_shares(args, record):
     return args.work / f'.{args.device}.{record["domain"][:16]}.shares.json'
 
 
+def updated_files(files, change):
+    source, destination, record, replace = (change[key] for key in ("source", "destination", "record", "replace"))
+    names = (destination,) if source is None else (source, destination)
+    require(all(isinstance(name, str) and Path(name).name == name and name.endswith(".json") for name in names)
+            and type(replace) is bool and replace == (destination in files)
+            and (source is None or (not replace and source in files and files[source] == record)),
+            "invalid staged registry write")
+    updated = dict(files)
+    if source is not None:
+        del updated[source]
+    updated[destination] = record
+    return updated
+
+
+def publish_registry_write(registry, change):
+    source, destination = change["source"], registry / change["destination"]
+    if source is None:
+        write_json(destination, change["record"], replace=change["replace"])
+    else:
+        os.rename(registry / source, destination)
+        sync_directory(registry)
+    (registry / REGISTRY_UPDATE).unlink()
+    sync_directory(registry)
+
+
 def commit_record(args, destination, record, *, source=None, replace=False):
     files = offline.kms_registry_files(args.registry)
+    change = {"source": source.name if source else None, "destination": destination.name,
+              "record": record, "replace": replace}
     previous = offline.kms_registry_digest(files)
-    if source is not None:
-        del files[source.name]
-    files[destination.name] = record
-    offline.note_kms_registry_update(args.state_dir, previous, offline.kms_registry_digest(files))
-    if source is None:
-        write_json(destination, record, replace=replace)
-    else:
-        os.rename(source, destination)
-        sync_directory(destination.parent)
+    expected = offline.kms_registry_digest(updated_files(files, change))
+    # Stage the exact write on the primary before the trusted journal authorizes it.
+    write_json(args.registry / REGISTRY_UPDATE, change, replace=True)
+    offline.note_kms_registry_update(args.state_dir, previous, expected)
+    publish_registry_write(args.registry, change)
+
+
+def require_current_registry(args):
+    update, signed = offline.read_kms_registry_state(args.state_dir)
+    require(update, "enroll the primary KMS DKEK registry with the direct card signer first")
+    files = offline.kms_registry_files(args.registry)
+    digest = offline.kms_registry_digest(files)
+    if digest == update["fingerprint"]:
+        return
+    intent = args.registry / REGISTRY_UPDATE
+    require(not signed and digest == update["previous"] and intent.is_file(),
+            "registry differs from the trusted signing state's latest registry update")
+    change = read_json(intent, private=True)
+    require(isinstance(change, dict) and set(change) == {"source", "destination", "record", "replace"},
+            "invalid staged registry write")
+    require(offline.kms_registry_digest(updated_files(files, change)) == update["fingerprint"],
+            "staged registry write differs from the trusted signing state")
+    publish_registry_write(args.registry, change)
+    raise offline.Refused("completed an interrupted registry write; retry on the current primary")
 
 
 def generate(args, token, seen):
@@ -550,7 +593,7 @@ def verify_registry(args, digest):
     print(f"Registry fingerprint verified against signed card record {record['sequence']}.")
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     steps = parser.add_subparsers(dest="step", required=True)
     for step in ("mint", "backup", "restore", "reconcile", "fingerprint", "verify-registry"):
@@ -583,7 +626,7 @@ def main():
         else:
             command.add_argument("--disposition", choices=("verify", "retire", "quarantine", "retire-unbacked"),
                                  required=True, help="verify a replacement or attest retirement or quarantine")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     os.umask(0o077)
     try:
         if args.step not in ("fingerprint", "verify-registry"):
@@ -602,8 +645,12 @@ def main():
                     "verification and retirement require an attached reader; quarantine is for an unavailable target")
         if args.step == "restore":
             require(re.fullmatch(r"[A-Za-z0-9]{1,64}", args.retired_serial), "invalid retired token serial")
-        with offline.locked_kms_registry(args.registry) as registry:
-            args.registry = registry
+        with ExitStack() as stack:
+            if args.step in ("fingerprint", "verify-registry"):
+                args.registry = stack.enter_context(offline.locked_kms_directory(args.registry, "trusted registry"))
+            else:
+                args.registry, args.state_dir = stack.enter_context(offline.locked_kms_context(args.registry, args.state_dir))
+                require_current_registry(args)
             records, pending, seen = registry_records(args.registry)
             if args.step == "fingerprint":
                 print(registry_digest(args.registry))

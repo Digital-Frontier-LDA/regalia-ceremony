@@ -24,7 +24,7 @@ import termios
 import time
 import unittest
 from argparse import Namespace
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -89,6 +89,7 @@ class KmsDkek(unittest.TestCase):
         self.bin = self.root / "bin"
         self.media = [self.root / str(index) for index in range(6)]
         self.calls = self.root / "calls"
+        self.contacts = self.root / "card-contact"
         self.transcription_patch = patch.object(self.kms, "verify_handwritten_forms", autospec=True)
         self.transcription = self.transcription_patch.start()
         self.addCleanup(self.transcription_patch.stop)
@@ -101,8 +102,12 @@ class KmsDkek(unittest.TestCase):
                         CEREMONY_THRESHOLD="4", CEREMONY_SHARES="6", EMU_SCHSM_OPENSC_PBE="1",
                         EMU_SCHSM_REAL="0", EMU_SCHSM_PWD_LEADING_BYTE="nonzero",
                         TEST_HSM_MODEL=str(MODEL), TEST_CALLS=str(self.calls), PATH=f"{self.bin}:{os.environ['PATH']}")
-        self.script("pkcs15-tool", 'printf "Serial number : %s\\n" "$TEST_TOKEN"\n')
+        self.script("pkcs15-tool", """
+if [ -n "${TEST_CARD_CONTACT:-}" ]; then printf 'pkcs15\\n' >> "$TEST_CARD_CONTACT"; fi
+printf "Serial number : %s\\n" "$TEST_TOKEN"
+""")
         self.script("sc-hsm-tool", """
+if [ -n "${TEST_CARD_CONTACT:-}" ]; then printf 'sc-hsm\\n' >> "$TEST_CARD_CONTACT"; fi
 case "${3:-}" in
     --create-dkek-share)
         printf 'create\\n' >> "$TEST_CALLS"
@@ -177,10 +182,15 @@ exec "$TEST_HSM_MODEL" "$@"
                 "replacement": self.kms.serial_digest(replacement) if replacement else None,
                 "retired": [], "backed_up": backed_up}
 
-    def setup_record(self, **kwargs):
+    def setup_record(self, *, pending_mint=False, **kwargs):
         record = self.record(**kwargs)
-        self.kms.write_json(self.registry / f'{record["device"]}.json', record)
+        name = f'{record["device"]}.mint.json' if pending_mint else f'{record["device"]}.json'
+        self.install_record(name, record)
         return record
+
+    def install_record(self, name, record):
+        args = Namespace(registry=self.registry, state_dir=self.state)
+        self.kms.commit_record(args, self.registry / name, record)
 
     def share_files(self, record, shares=None):
         paths = []
@@ -596,7 +606,7 @@ exec "$TEST_HSM_MODEL" "$@"
 
     def test_relabelled_values_decrypt_but_wrong_fingerprint_refuses_before_mutation(self):
         record = dict(self.record(), blob=self.other_blob.hex())
-        self.kms.write_json(self.registry / f"{DEVICE_A}.json", record)
+        self.install_record(f"{DEVICE_A}.json", record)
         self.prepare("TESTB")
         # The independent alternate blob decrypts with this quorum's password.
         foreign = dict(self.record(device=DEVICE_B), prime=record["prime"])
@@ -658,6 +668,79 @@ exec "$TEST_HSM_MODEL" "$@"
         self.assertEqual(self.calls.read_text().splitlines(), ["create", "import"])
         self.assertFalse((self.registry / f"{DEVICE_A}.mint.json").exists())
         self.assertTrue((self.registry / f"{DEVICE_A}.json").exists())
+
+    def test_stale_mint_reservation_never_contacts_pending_token(self):
+        record = self.setup_record(pending_mint=True)
+        self.stage(record)
+        self.prepare("TESTA")
+        stale = self.root / "stale-registry"
+        shutil.copytree(self.registry, stale)
+        self.reconcile("retire", token="TESTA")
+        with patch.object(self, "registry", stale):
+            before = self.snapshot()
+            self.mint(resume=True, TEST_CARD_CONTACT=str(self.contacts),
+                      refusal="registry differs from the trusted signing state's latest registry update")
+            self.assertEqual(self.snapshot(), before)
+        self.assertFalse(self.contacts.exists())
+
+    def test_stale_restore_reservation_never_contacts_pending_replacement(self):
+        record = self.setup_record(replacement="TESTB", backed_up=True)
+        paths = self.share_files(record)
+        self.prepare("TESTB")
+        stale = self.root / "stale-registry"
+        shutil.copytree(self.registry, stale)
+        self.reconcile("retire", token="TESTB")
+        with patch.object(self, "registry", stale):
+            before = self.snapshot()
+            self.restore(paths[:4], TEST_CARD_CONTACT=str(self.contacts),
+                         refusal="registry differs from the trusted signing state's latest registry update")
+            self.assertEqual(self.snapshot(), before)
+        self.assertFalse(self.contacts.exists())
+
+    def test_stale_backup_stops_before_transcription_and_media_writes(self):
+        record = self.setup_record()
+        self.stage(record)
+        stale = self.root / "stale-registry"
+        shutil.copytree(self.registry, stale)
+        self.prepare("TESTA", active=True)
+        self.reconcile("retire-unbacked", token="TESTA")
+        with patch.object(self, "registry", stale):
+            before = self.snapshot()
+            command = ["backup", "--registry", str(stale), "--device", DEVICE_A, "--state-dir", str(self.state),
+                       "--work", str(self.work)]
+            for path in self.media:
+                command.extend(("--media", str(path)))
+            shown = io.StringIO()
+            original_umask = os.umask(0o077)
+            try:
+                with (self.fake_volumes(), redirect_stderr(shown),
+                      patch.dict(os.environ, {"CEREMONY_ALLOW_SWAP": self.env["CEREMONY_ALLOW_SWAP"]})):
+                    self.assertEqual(self.kms.main(command), 1)
+            finally:
+                os.umask(original_umask)
+            self.assertIn("registry differs from the trusted signing state's latest registry update", shown.getvalue())
+            self.transcription.assert_not_called()
+            self.assertEqual(self.snapshot(), before)
+
+    def test_interrupted_primary_rename_replays_only_the_staged_write(self):
+        record = self.setup_record(pending_mint=True)
+        self.stage(record)
+        self.prepare("TESTA")
+        pending = self.registry / f"{DEVICE_A}.mint.json"
+        retired = self.registry / f'{DEVICE_A}.{record["domain"][:16]}.retired.json'
+        args = Namespace(registry=self.registry, state_dir=self.state)
+        with (patch.object(self.kms, "publish_registry_write", side_effect=OSError("interrupted")),
+              self.assertRaisesRegex(OSError, "interrupted")):
+            self.kms.commit_record(args, retired, record, source=pending)
+        before = self.snapshot()
+        self.mint(resume=True, TEST_CARD_CONTACT=str(self.contacts), refusal="completed an interrupted registry write")
+        self.assertFalse(pending.exists())
+        self.assertEqual(self.kms.read_json(retired), record)
+        self.assertFalse((self.registry / self.kms.REGISTRY_UPDATE).exists())
+        self.assertFalse(self.contacts.exists())
+        after = self.snapshot()
+        self.assertEqual({key: value for key, value in after.items() if not key.startswith("registry/")},
+                         {key: value for key, value in before.items() if not key.startswith("registry/")})
 
     def test_zero_kcv_blocks_publication_and_backup(self):
         self.prepare("TESTA")
@@ -800,7 +883,8 @@ exec "$TEST_HSM_MODEL" "$@"
         card_record = json.loads((EMU / "tests/vectors/card-ceremony-record/valid.json").read_bytes())["record"]
         entry = {"alg": "ed25519", "key": self.root_key}
         ok = self.kms.offline
-        card_record.update(root_entry=entry, root_fingerprint=ok.root_fingerprint(entry))
+        card_record.update(root_entry=entry, root_fingerprint=ok.root_fingerprint(entry),
+                           tool=ok.card_record_tool(self.kms.registry_digest(self.registry)))
         self.kms.write_json(state / ok.SIGNING_STATE, {"schema": ok.SCHEMA_SIGNING_STATE, "root": self.root_key})
         ok.append_card_record_line(state, card_record)
 
@@ -826,10 +910,10 @@ exec "$TEST_HSM_MODEL" "$@"
             imports.append(str(fact))
         return str(sealed), str(cards), imports, str(out), "\n".join(shares[:2]) + "\n"
 
-    def sign_registry(self, material, registry):
+    def sign_registry(self, material, registry, *, refusal=None):
         ok = self.kms.offline
         sealed, cards, imports, out, shares = material
-        shown = io.StringIO()
+        shown, output = io.StringIO(), io.StringIO()
 
         def confirm(prompt):
             info = shown.getvalue().splitlines()
@@ -839,11 +923,23 @@ exec "$TEST_HSM_MODEL" "$@"
 
         # The hosted runner may have swap enabled. Only synthetic shares and keys
         # reach this signer, just as in the other emulator signing suites.
-        with (ok.locked_kms_registry(registry) as locked, redirect_stderr(shown),
+        command = ["card-record", "--sealed", sealed, "--cards", cards, "--release-import", imports[0],
+                   "--release-import", imports[1], "--kms-dkek-registry", str(registry), "--state-dir",
+                   str(self.state), "--out", out]
+        with (redirect_stderr(shown), redirect_stdout(output),
+              patch.object(sys, "stdin", io.StringIO(shares)),
+              patch.object(ok.card_record, "__defaults__", (False, confirm, None)),
               patch.dict(os.environ, {"CEREMONY_ALLOW_SWAP": self.env["CEREMONY_ALLOW_SWAP"]})):
-            _, path, _ = ok.card_record(sealed, cards, imports, self.state, out, io.StringIO(shares), ask=confirm,
-                                       registry_fingerprint=self.kms.registry_digest(locked))
-        return path
+            status = ok.main(command)
+        if refusal:
+            self.assertEqual(status, 1)
+            self.assertIn(refusal, shown.getvalue())
+            self.assertEqual(output.getvalue(), "")
+            return None
+        self.assertEqual(status, 0, shown.getvalue())
+        self.assertIn("SIGNED by the root", output.getvalue())
+        sequence = int(output.getvalue().split()[2])
+        return Path(out) / f"card-record-{sequence}.record.json"
 
     def verify_copy(self, copy, card, **kwargs):
         args = ["--card-record", card, "--state-dir", self.state, "--root-key", self.root_key]
@@ -859,8 +955,7 @@ exec "$TEST_HSM_MODEL" "$@"
         self.verify_copy(old_copy, prior)
         change()
         self.verify_copy(old_copy, prior, refusal="awaiting a new signed card record")
-        with self.assertRaisesRegex(self.kms.offline.Refused, "must carry the latest KMS DKEK registry fingerprint"):
-            self.sign_registry(material, old_copy)
+        self.sign_registry(material, old_copy, refusal="must carry the latest KMS DKEK registry fingerprint")
         current = self.sign_registry(material, self.registry)
         self.verify_copy(self.registry, current)
         shutil.copytree(self.registry, new_copy)

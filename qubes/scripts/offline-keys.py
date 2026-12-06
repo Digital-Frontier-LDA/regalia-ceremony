@@ -1723,16 +1723,21 @@ def latest_kms_registry_update(lines, root):
     return None, False
 
 
+def read_kms_registry_state(state_dir):
+    root = _signing_state_root(state_dir, _state_dir_info(state_dir))
+    lines = read_signing_state(state_dir, root)
+    require(card_lines_of(lines, root), "the KMS DKEK registry needs an established card signing state")
+    return latest_kms_registry_update(lines, root)
+
+
 def note_kms_registry_update(state_dir, previous, fingerprint):
     root = _signing_state_root(state_dir, _state_dir_info(state_dir))
 
     def follows(lines, data):
         require(card_lines_of(lines, root), "the KMS DKEK registry needs an established card signing state")
-        update, signed = latest_kms_registry_update(lines, root)
-        if update:
-            # An interrupted atomic write may have left either side of the last intent.
-            allowed = (update["fingerprint"],) if signed else (update["fingerprint"], update["previous"])
-            require(previous in allowed, "registry differs from the trusted signing state's latest registry update")
+        update, _ = latest_kms_registry_update(lines, root)
+        require(update and previous == update["fingerprint"],
+                "registry differs from the trusted signing state's latest registry update")
 
     _append_line(state_dir, {"kind": KMS_REGISTRY_UPDATE, "key": root, "previous": previous,
                              "fingerprint": fingerprint}, follows)
@@ -1977,18 +1982,27 @@ def card_registry_fingerprint(record):
 
 
 @contextmanager
-def locked_kms_registry(registry):
+def locked_kms_directory(path, label):
     import fcntl
-    directory = os.open(registry, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         info = os.fstat(directory)
         require(info.st_uid == os.geteuid() and not info.st_mode & 0o077,
-                "trusted registry directory must be owner-only (mode 0700)")
+                f"{label} directory must be owner-only (mode 0700)")
         fcntl.flock(directory, fcntl.LOCK_EX)
         # Open all records relative to the locked directory, even if its path moves.
         yield Path(f"/proc/self/fd/{directory}")
     finally:
         os.close(directory)
+
+
+@contextmanager
+def locked_kms_context(registry, state_dir):
+    with locked_kms_directory(registry, "trusted registry") as primary:
+        require(not os.path.samefile(primary, state_dir), "registry and signing state need separate directories")
+        # Serialize writers even if they were launched against different copies.
+        with locked_kms_directory(state_dir, "trusted signing state") as state:
+            yield primary, f"{state}/."
 
 
 def read_dkek_json(path, *, private=False):
@@ -2596,10 +2610,11 @@ def main(argv=None):
                   "baseline and the rebuild record" % (source, record["sequence"] - 1, record["sequence"], path, args.state_dir))
         elif args.command == "card-record":
             require(args.cards, "--cards is required")
-            lock = locked_kms_registry(args.kms_dkek_registry) if args.kms_dkek_registry else nullcontext()
-            with lock as registry:
+            lock = (locked_kms_context(args.kms_dkek_registry, args.state_dir)
+                    if args.kms_dkek_registry else nullcontext((None, args.state_dir)))
+            with lock as (registry, state):
                 fingerprint = kms_registry_digest(kms_registry_files(registry)) if registry is not None else None
-                record, path, recovered = card_record(args.sealed, args.cards, args.release_import, args.state_dir, args.out,
+                record, path, recovered = card_record(args.sealed, args.cards, args.release_import, state, args.out,
                                                       sys.stdin, args.first_card_record, registry_fingerprint=fingerprint)
             if recovered:
                 print("RELEASED card record %d left by the last run (it crashed after the log line): %s. Nothing new was signed; "
