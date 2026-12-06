@@ -19,6 +19,15 @@ REGISTRY = "registry"
 PROPOSAL = "manifest-proposal.json"
 ENVELOPE = "manifest-signed.json"
 ADMISSION = "admission-readback.json"
+# The bare-metal lease service writes this unsigned runtime document. The node,
+# rather than the offline kit, judges its boot clock and authenticated readiness.
+NODE_ADMISSION_FIELDS = (
+    "schema", "node_id", "session_id", "boot_id", "epoch", "manifest_digest", "hsm_serials", "lease_issued_at",
+    "requested_boottime_ms", "cluster_id", "state_epoch", "state_revision", "session_key", "serve_until_boottime_ms",
+    "mode", "reason",
+)
+BOOT_ID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+MAX_LEASE_MS = 30_000
 
 
 def manifest_digest(manifest):
@@ -144,22 +153,44 @@ class PinStore:
                      "registry does not match the verified pinned card fingerprint")
 
     def check_admission(self, head, tip, evidence):
-        self.offline._exact(evidence, ("node_id", "epoch", "manifest_digest"), "node admission readback")
+        digest = evidence.get("admission_sha256") if isinstance(evidence, dict) else None
+        self.require(isinstance(digest, str) and HEX.fullmatch(digest) and digest != "0" * 64,
+                     "confirm a live node admission file digest before replacing custody copies")
+        self.offline._exact(evidence, ("node_id", "epoch", "manifest_digest", "admission_sha256"), "node admission readback")
         self.require(type(evidence["epoch"]) is int and evidence["epoch"] == head["epoch"]
                      and evidence["manifest_digest"] == head["digest"],
                      "node admission readback does not match the current epoch and digest")
         self.require(any(node["node_id"] == evidence["node_id"] and node["state"] in ("ACTIVE", "DRAINING")
                          for node in tip["nodes"]), "admission readback names a node that is not a serving node in this manifest")
 
-    def confirm_admission(self, head, tip, typed):
+    def confirm_admission(self, head, tip, typed, capture):
         fields = typed.split()
-        self.require(len(fields) == 4 and fields[0] == "ADMITTED",
-                     "readback must report ADMITTED followed by the node ID, epoch and manifest digest")
-        _, node, epoch, digest = fields
+        self.require(len(fields) == 6 and fields[0] == "ADMITTED",
+                     "readback must report ADMITTED followed by node ID, epoch, manifest digest, admission SHA-256 and node boottime")
+        _, node, epoch, digest, admission_sha256, observed = fields
         self.require(epoch == str(head["epoch"]), "node admission readback does not match the current epoch and digest")
-        evidence = {"node_id": node, "epoch": head["epoch"], "manifest_digest": digest}
+        evidence = {"node_id": node, "epoch": head["epoch"], "manifest_digest": digest, "admission_sha256": admission_sha256}
         self.check_admission(head, tip, evidence)
-        self.store(self.directory / head["bundle"] / ADMISSION, evidence)
+        raw = read_bytes(capture, 4096)
+        self.require(hashlib.sha256(raw).hexdigest() == admission_sha256,
+                     "captured file does not match the node admission file digest read back from the console")
+        document = json.loads(raw)
+        self.offline._exact(document, NODE_ADMISSION_FIELDS, "captured node admission file")
+        self.require(document["schema"] == "regalia.admission/v4", "unsupported node admission file schema")
+        self.require(type(document["epoch"]) is int and all(document[key] == evidence[key] for key in
+                     ("node_id", "epoch", "manifest_digest")), "captured node admission does not match the confirmed node, epoch and digest")
+        boot, session = document["boot_id"], document["session_id"]
+        self.require(isinstance(boot, str) and BOOT_ID.fullmatch(boot) and isinstance(session, str) and HEX.fullmatch(session),
+                     "captured node admission has no valid boot and session identity")
+        self.require(re.fullmatch(r"[1-9][0-9]{0,18}", observed), "read back the node's positive boottime in milliseconds")
+        at = int(observed)
+        requested, until = document["requested_boottime_ms"], document["serve_until_boottime_ms"]
+        mode = "single" if tip.get("topology", {}).get("profile") == "single-node" else "lease"
+        self.require(type(requested) is int and type(until) is int and 0 <= requested <= at < until <= at + MAX_LEASE_MS
+                     and document["mode"] == mode and document["reason"] == "",
+                     "node was not admitted under a serving lease at the observed boottime")
+        # A fresh console readback may replace a tuple-only receipt from an older kit.
+        self.store(self.directory / head["bundle"] / ADMISSION, evidence, replace=True)
 
     def require_admission(self, head, tip):
         path = self.directory / head["bundle"] / ADMISSION

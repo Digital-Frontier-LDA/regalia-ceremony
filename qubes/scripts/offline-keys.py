@@ -2518,8 +2518,9 @@ def kms_pin_command(args):
             print("Signed successor staged and verified. Publish it and confirm node admission before replacing custody copies.")
         elif args.action == "confirm-admission":
             _, tip, _ = store.current(head)
-            typed = _tty_ask("Type ADMITTED followed by the node ID, epoch and full manifest digest read back from the ready node: ")
-            store.confirm_admission(head, tip, typed)
+            typed = _tty_ask("Type ADMITTED followed by the node ID, epoch, full manifest digest, admission file SHA-256 "
+                             "and boottime in milliseconds read back from the ready node: ")
+            store.confirm_admission(head, tip, typed, args.node_admission)
             print("Node admission confirmed for the current pin. Verify custody copies before replacing them.")
         else:
             successor = store.publish(head, check_only=args.action == "verify-pending")
@@ -2596,7 +2597,8 @@ def main(argv=None):
     a.add_argument("--who", required=True)
     actions.add_parser("verify-pending", help="verify the exact signed successor without advancing the current pin")
     actions.add_parser("publish", help="read back and commit the exact signed successor as the current pin")
-    actions.add_parser("confirm-admission", help="record an operator's live readback of node admission for the published pin")
+    a = actions.add_parser("confirm-admission", help="check an operator's live node admission readback for the published pin")
+    a.add_argument("--node-admission", required=True, type=Path, help="private copy of the exact runtime admission file read on the node")
     s = sub.add_parser("sign", help="a signing session: the k shares on standard input, one per line")
     s.add_argument("--sealed", required=True)
     s.add_argument("--who", required=True, help="the person signing, as recorded")

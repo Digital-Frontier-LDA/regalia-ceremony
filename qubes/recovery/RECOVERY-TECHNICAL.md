@@ -249,16 +249,29 @@ Finish each registry change in this order.
    Propagate that committed chain during the window. Publication leaves finalization
    incomplete. Preserve the live state and the new chain in the ceremony evidence.
 4. Verify admission on the node under the new epoch before replacing any existing custody
-   copy. On the authenticated node console, run `python3 -Es -m deploy.baremetal.admission`
-   to read its live admission. Confirm it reports an unexpired normal or single-node
-   admission for the intended node, and that the node's authenticated
-   `/v1/health/ready` returns HTTP 200. Read admission again and confirm that the node,
-   epoch and full `manifest_digest` stayed the same across the readiness check. Record
-   those observed values, the readiness result and time in the ceremony evidence. Enter
-   `ADMITTED NODE_ID EPOCH MANIFEST_DIGEST` at `kms-pin confirm-admission` using the
-   values observed on the node. The offline tool checks the readback against its current
-   verified chain. A saved admission file or the ceremony's expected digest alone cannot
-   establish live serving. [Runtime admission and readiness](https://github.com/Digital-Frontier-LDA/regalia-kms/blob/78b7dddfdabff60c7849e5c8b4d290b74e98a0cf/deploy/baremetal/README.md#L239-L251)
+   copy. On the authenticated node console, take a private RAM copy of the running
+   daemon's configured admission file (default `/run/regalia/admission/admission.json`).
+   Inspect that capture using `python3 -Es -m deploy.baremetal.admission "$capture"`
+   on the node. Require an unexpired normal or single-node admission for the intended
+   node. Check that the node's authenticated `/v1/health/ready` returns HTTP 200. Reread
+   live admission and confirm it is still admitted with the same node, boot ID, session,
+   epoch and full `manifest_digest`. Read the node's boot clock in milliseconds using
+   `python3 -Es -c 'from deploy.baremetal.admission import boottime_ms; print(boottime_ms())'`.
+   If the capture has expired by that reading, take a fresh one and repeat the checks.
+   Run `sha256sum "$capture"` on the node. Record the observed node, epoch, manifest
+   digest, capture SHA-256, boot-clock reading, readiness result and time in private
+   ceremony evidence. Transfer the unchanged capture to the offline kit in RAM via the
+   established private transfer procedure. Keep its raw contents out of logs and custody
+   copies, and discard the temporary capture after the tool confirms it.
+
+   At `kms-pin confirm-admission --node-admission "$node_capture"`, enter
+   `ADMITTED NODE_ID EPOCH MANIFEST_DIGEST ADMISSION_SHA256 BOOTTIME_MS` from the node
+   console readback. The kit checks the capture's hash, exact node and current verified
+   epoch and digest, and whether the record shows a serving lease at the observed node
+   boot time. The admission record and readiness response are unsigned. The operator's
+   console readback establishes their origin and binds the readiness check to the capture.
+   The offline tool cannot cryptographically authenticate the node or HTTP response from
+   the capture. A tuple-only receipt requires a fresh node readback. [Runtime admission and readiness](https://github.com/Digital-Frontier-LDA/regalia-kms/blob/b6ec8c3570e894c8b2e22b393bff62233f038c6f/deploy/baremetal/README.md#L239-L251)
 5. Verify the updated primary against the new signed record. Verify each staged recovery
    copy against it using the same trusted signing state and independently pinned root.
    After genesis use the published chain and the independent publication directory.
@@ -285,7 +298,7 @@ in the pending bundle. After a rebuild, pass its envelope first as an additional
 "${pin_command[@]}" verify-pending
 "${pin_command[@]}" publish
 # After the live node checks in step 4:
-"${pin_command[@]}" confirm-admission
+"${pin_command[@]}" confirm-admission --node-admission "$node_capture"
 ```
 
 If admission fails or stalls after publication, keep the maintenance window open and
@@ -297,13 +310,21 @@ the next membership epoch. The previous tip remains in the chain. Never reinstal
 older chain or reuse its admission report. Verify admission on the node for the
 corrective epoch, then verify and replace the custody copies in the same order.
 
-The hosted emulator measured **2.779 seconds** for a post-genesis corrective finalization.
+The hosted emulator measured **2.779 seconds**, a lower bound for the tool steps in a post-genesis corrective finalization.
 This was wall-clock time from durable intent through both offline-root signing commands,
 verification and publication of the new tip, synthetic admission readback, and replacement
 of a test custody copy. It excluded the preceding token and registry operation, real
 chain propagation, live lease acquisition and node readiness, and time for operators to
 assemble the quorum or handle physical media. It did not measure the production serving gap.
 [Emulator rehearsal log](https://github.com/Digital-Frontier-LDA/regalia-ceremony/actions/runs/47651699556/job/146088989979)
+
+The staging real-TPM harness (`regalia-kms-hhs`) will measure both intervals during the
+owner-approved staging cycle:
+
+- **Total ceremony time — TO BE MEASURED** from the start of the ceremony through
+  verified node re-admission in step 4.
+- **Serving gap — TO BE MEASURED** from activation of the advanced chain on the node
+  through restored readiness (HTTP 200 under the new epoch).
 
 Keep the publication directory and its pending bundle through every interruption. A pending
 advance blocks ordinary verification, open and rebuild. With a saved signed membership
