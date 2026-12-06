@@ -197,7 +197,7 @@ class Rebuild(unittest.TestCase):
         sync_directory = ok._fsync_dir
 
         def refuse_log_parent(path):
-            if path == self.state:
+            if os.path.realpath(path) == self.state:
                 raise OSError("rebuild log parent sync interrupted")
             sync_directory(path)
 

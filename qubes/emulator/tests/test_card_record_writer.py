@@ -323,7 +323,8 @@ class Writer(unittest.TestCase):
     def test_every_new_name_is_made_durable(self):
         """d9 on #128: the directories are synced after the pending file, the marker, the log line and the release."""
         synced = []
-        with unittest.mock.patch.object(ok, "_fsync_dir", side_effect=lambda path: synced.append(os.path.basename(path))):
+        with unittest.mock.patch.object(ok, "_fsync_dir",
+                                        side_effect=lambda path: synced.append(os.path.basename(os.path.realpath(path)))):
             self.sign(first=True)
         self.assertEqual(synced, ["out", "state", "state", "out"])
 
@@ -373,7 +374,7 @@ class Writer(unittest.TestCase):
         sync_directory = ok._fsync_dir
 
         def refuse_log_parent(path):
-            if path == self.state:
+            if os.path.realpath(path) == self.state:
                 raise OSError("card signing log parent sync interrupted")
             sync_directory(path)
 

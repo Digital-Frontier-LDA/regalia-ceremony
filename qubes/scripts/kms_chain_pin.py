@@ -128,6 +128,7 @@ class PinStore:
 
     def init(self):
         self.require(not list(self.directory.iterdir()), "initialize only an empty trusted publication directory")
+        self.offline._fsync_dir(self.directory.parent)
         self.store(self.directory / HEAD, self.empty_head())
 
     def verify_chain(self, path):
@@ -263,6 +264,10 @@ class PinStore:
         record = self.card(document, tip["card_record"])
         files = self.offline.kms_registry_files(registry)
         self.check_registry(files, record, allow_empty=True)
+        if first:
+            # The kit directory may have just been created. Make its name
+            # durable before publishing (or accepting a retry of) its first pin.
+            self.offline._fsync_dir(self.directory.parent)
         if tip["epoch"] == head["epoch"]:
             if first:
                 self.require(json.loads(read_bytes(bundle / CARD, 1 << 20)) == document

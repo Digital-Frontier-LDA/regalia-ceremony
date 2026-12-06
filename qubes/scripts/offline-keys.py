@@ -1596,14 +1596,14 @@ def _signing_state_root(state_dir, info):
     return marker["root"]
 
 
-def read_signing_state(state_dir, pinned_root):
+def read_signing_state(state_dir, pinned_root, *, durable=False):
     """The card-record consumer's view of the laptop's state directory: its marker (O_NOFOLLOW, a regular file of the
     directory's owner, 0600, exactly {schema, root}, root the PINNED one; a missing marker is refused, since an empty
     or foreign directory cannot be judged) and then its signing record's lines. Returns the lines (dicts or
     whatever JSON each line holds, for card_record_current to judge)."""
     import stat as _stat
     info = _marker_for(state_dir, pinned_root)
-    lines = _signing_record_lines(_signing_record_bytes(state_dir, info))
+    lines = _signing_record_lines(_signing_record_bytes(state_dir, info, durable=durable))
     baselines = [line for line in lines if isinstance(line, dict) and line.get("kind") == BASELINE_KIND]
     if baselines:                               # a rebuilt log carries the root-signed record of its rebuild (d9 on #406)
         try:
@@ -1626,22 +1626,48 @@ def read_signing_state(state_dir, pinned_root):
     return lines
 
 
-def _signing_record_bytes(state_dir, info):
+@contextmanager
+def _signing_record_reader(state_dir, info, *, durable=False):
     """The signing record's bytes as the marker's directory (`info`, its stat) holds them: never through a link, the
     owner's 0600 regular file, and whole. A link to an older copy, or a tail cut off at a line boundary, would make an
     older card record read as the newest (d9 on #126)."""
+    import fcntl
     import stat as _stat
-    try:
-        fd = os.open(os.path.join(state_dir, SIGNING_RECORD), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    except FileNotFoundError:
-        raise Refused("%s holds no %s" % (state_dir, SIGNING_RECORD)) from None
-    except OSError as error:
-        raise Refused("%s cannot be opened as a regular file (%s)" % (SIGNING_RECORD, error)) from None
-    with os.fdopen(fd, "rb") as f:
+    with ExitStack() as stack:
+        parent = None
+        path = os.path.join(state_dir, SIGNING_RECORD)
+        if durable:
+            parent = os.open(state_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            stack.callback(os.close, parent)
+            require(os.path.samestat(os.fstat(parent), info), "the signing state directory changed")
+            path = SIGNING_RECORD
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
+        except FileNotFoundError:
+            raise Refused("%s holds no %s" % (state_dir, SIGNING_RECORD)) from None
+        except OSError as error:
+            raise Refused("%s cannot be opened as a regular file (%s)" % (SIGNING_RECORD, error)) from None
+        f = stack.enter_context(os.fdopen(fd, "rb"))
+        if durable:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise Refused("another process is writing %s: retry the operation" % SIGNING_RECORD) from None
         log_info = os.fstat(f.fileno())
         require(_stat.S_ISREG(log_info.st_mode) and log_info.st_uid == info.st_uid and _stat.S_IMODE(log_info.st_mode) == 0o600,
                 "%s must be a regular file of the directory's owner, mode 0600" % SIGNING_RECORD)
-        return f.read(MAX_SIGNING_RECORD + 1)
+        data = f.read(MAX_SIGNING_RECORD + 1)
+        if durable:
+            # A complete line can still be visible after a failed append fsync.
+            # Sync this open log and its directory under the same lock used by writers.
+            os.fsync(f.fileno())
+            _fsync_dir(f"/proc/self/fd/{parent}")
+        yield data
+
+
+def _signing_record_bytes(state_dir, info, *, durable=False):
+    with _signing_record_reader(state_dir, info, durable=durable) as data:
+        return data
 
 
 def _signing_record_split(data):
@@ -1744,8 +1770,7 @@ def note_kms_registry_update(state_dir, previous, fingerprint):
                 "registry differs from the trusted signing state's latest registry update")
 
     _append_line(state_dir, {"kind": KMS_REGISTRY_UPDATE, "key": root, "previous": previous,
-                             "fingerprint": fingerprint}, follows)
-    _fsync_dir(state_dir)
+                             "fingerprint": fingerprint}, follows, sync_parent=True)
 
 
 def append_card_record_line(state_dir, record, now=None):
@@ -1779,7 +1804,7 @@ def append_card_record_line(state_dir, record, now=None):
     return _append_line(state_dir, line, follows)
 
 
-def _append_line(state_dir, line, follows):
+def _append_line(state_dir, line, follows, *, sync_parent=False):
     """One line appended to the signing record and synced, after `follows` has judged the lines already there (read
     whole, by the reader's rule): the directory this user's 0700 one, the log its owner's 0600 regular file."""
     import fcntl
@@ -1813,6 +1838,8 @@ def _append_line(state_dir, line, follows):
         while data:
             data = data[os.write(fd, data):]
         os.fsync(fd)
+        if sync_parent:
+            _fsync_dir(state_dir)
     finally:
         os.close(fd)
     return line
@@ -2074,8 +2101,7 @@ def kms_signing_root(state_dir):
 
 
 def kms_live_state(state_dir, root):
-    _fsync_dir(state_dir)
-    lines = read_signing_state(state_dir, root)
+    lines = read_signing_state(state_dir, root, durable=True)
     card_lines_of(lines, root)
     return lines
 
@@ -2101,10 +2127,15 @@ def load_card_facts(cards_path, release_paths):
     return cards, release_from_imports(release_paths)
 
 
-def release_card_envelope(pending, final, state_dir, out):
-    _fsync_dir(state_dir)
-    os.rename(pending, final)
-    _fsync_dir(out)
+def release_card_envelope(pending, final, state_dir, out, record):
+    root = record["root_entry"]["key"]
+    info = _marker_for(state_dir, root)
+    with _signing_record_reader(state_dir, info, durable=True) as data:
+        cards = card_lines_of(_signing_record_lines(data), root)
+        require(cards and (cards[-1]["sequence"], cards[-1]["digest"]) == card_pin_tuple(record),
+                "the signing record changed before releasing this card envelope")
+        os.rename(pending, final)
+        _fsync_dir(out)
 
 
 def card_record(sealed_path, cards_path, release_paths, state_dir, out, stream, first=False, ask=_tty_ask, now=None, *,
@@ -2179,7 +2210,7 @@ def card_record(sealed_path, cards_path, release_paths, state_dir, out, stream, 
                           % (n, os.path.basename(kept), n + 1)) from None
         final = path.replace(".pending.json", ".record.json")
         require(not os.path.lexists(final), "%s exists beside its pending copy" % final)
-        release_card_envelope(path, final, state_dir, out)
+        release_card_envelope(path, final, state_dir, out, record)
         return record, final, True
     sequence = newest + 1
     supersedes = card_lines[-1]["digest"] if card_lines else ""
@@ -2232,7 +2263,7 @@ def card_record(sealed_path, cards_path, release_paths, state_dir, out, stream, 
             os.fsync(f.fileno())
         _fsync_dir(state_dir)
     append_card_record_line(state_dir, record, now)       # the log names it BEFORE it is released
-    release_card_envelope(pending_path, final_path, state_dir, out)
+    release_card_envelope(pending_path, final_path, state_dir, out, record)
     return record, final_path, False
 
 
@@ -2271,7 +2302,7 @@ def card_record_rebuild(sealed_path, disc_record, state_dir, out, stream, pin=No
                     card_registry_fingerprint(record) == card_registry_fingerprint(old),
                     "the interrupted rebuild has a different freshness source or registry fingerprint")
             require(not os.path.lexists(final_path), "%s exists beside its pending copy" % final_path)
-            release_card_envelope(pending_path, final_path, state_dir, out)
+            release_card_envelope(pending_path, final_path, state_dir, out, record)
             return record, final_path, lines[0]["source"]
     for name in (SIGNING_STATE, SIGNING_RECORD, REBUILD_RECORD):
         require(not os.path.lexists(os.path.join(state_dir, name)),
@@ -2333,7 +2364,7 @@ def card_record_rebuild(sealed_path, disc_record, state_dir, out, stream, pin=No
     _append_line(state_dir, {"kind": BASELINE_KIND, "sequence": n, "digest": digest, "key": root_hex, "at": stamp, "source": source}, lambda existing, data: None)
     write_new(os.path.join(out, "card-record-rebuild-%d.record.json" % n), signed_rebuild, 0o644)     # for the disc
     append_card_record_line(state_dir, record, now)       # the log names N+1 BEFORE it is released
-    release_card_envelope(pending_path, final_path, state_dir, out)
+    release_card_envelope(pending_path, final_path, state_dir, out, record)
     return record, final_path, source
 
 

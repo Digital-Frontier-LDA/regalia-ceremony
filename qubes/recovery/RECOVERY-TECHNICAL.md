@@ -220,7 +220,9 @@ Use this procedure for a kit that reached genesis before it had a publication di
 Take the current epoch and full manifest digest from the independently verified fleet or
 ceremony master record. Obtain the chain and matching signed card envelope separately. On
 the trusted kit volume create a private 0700 directory, separate from the registry and
-signing state. Skip the pre-genesis initializer and the initial `adopt` above. Run this
+signing state, directly inside an existing durable directory. Both initializers sync the
+containing directory before establishing the pin and refuse if that sync fails. Skip the
+pre-genesis initializer and the initial `adopt` above. Run this
 block in a fresh shell with the trusted kit paths and observed tip set:
 
 ```bash
@@ -264,6 +266,7 @@ Finish each registry change in this order.
    committing a change. Use the same primary, publication directory and live signing state
    for retries. The tool can finish the exact staged write when the publication journal
    authorizes its predecessor and target, even if the live journal append was interrupted.
+   Replay requires both the live journal file and its directory to sync successfully.
    It stops after replay and asks you to retry before any card or custody operation.
    Preserve the staged write and the live primary.
 2. Sign the next card record against the updated primary and the same signing state.

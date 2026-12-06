@@ -585,7 +585,9 @@ def backup(args, record, *, record_intent=None):
         for path, doc in zip(destinations, documents):
             if path not in existing:
                 write_share(path, doc)
-        readback = [read_json(path, private=True) for path in destinations]
+        # A share may have been replaced during transcription. Sync the exact
+        # opened files used for final readback and their pinned media directories.
+        readback = [read_json(path, private=True, sync_parent=True) for path in destinations]
     require(readback == documents, "custody media readback differs from the minted shares")
     password = verify_quorums(record, collect(record, readback))
     require(domain_of(bytes.fromhex(record["blob"]), password) == record["domain"],

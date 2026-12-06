@@ -828,11 +828,15 @@ if [ "$*" = "-4 route show default" ]; then printf 'default dev test0\\n'; fi
             self.assertTrue(appended.endswith(b"\n"))
             self.assertEqual(json.loads(appended)["kind"], self.kms.offline.KMS_REGISTRY_UPDATE)
             before = self.snapshot()
-            with (patch.dict(os.environ, self.env_for("TESTA", TEST_CARD_CONTACT=str(self.contacts))),
-                  redirect_stderr(io.StringIO()) as shown, redirect_stdout(io.StringIO()) as output):
-                self.assertEqual(self.kms.main(command), 1)
-                self.assertIn("unavailable input, storage or card tool", shown.getvalue())
-                self.assertEqual(output.getvalue(), "")
+            umask = os.umask(0o077)
+            try:
+                with (patch.dict(os.environ, self.env_for("TESTA", TEST_CARD_CONTACT=str(self.contacts))),
+                      redirect_stderr(io.StringIO()) as shown, redirect_stdout(io.StringIO()) as output):
+                    self.assertEqual(self.kms.main(command), 1)
+                    self.assertIn("unavailable input, storage or card tool", shown.getvalue())
+                    self.assertEqual(output.getvalue(), "")
+            finally:
+                os.umask(umask)
             self.assertEqual(self.snapshot(), before)
             self.assertTrue(pending.is_file())
             self.assertFalse(retired.exists())
