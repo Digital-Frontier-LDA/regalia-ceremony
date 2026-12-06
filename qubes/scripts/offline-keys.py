@@ -2048,6 +2048,8 @@ def locked_kms_pin_store(directory, root, tool_root=None, tool_digest=None, *, s
     helpers = SimpleNamespace(require=require, canonical=canonical, _exact=_exact, _fsync_dir=_fsync_dir,
                               _state_dir_info=_state_dir_info, tree_digest=tree_digest, fs_type=fs_type, PYTHON=PYTHON,
                               verify_card_record=verify_card_record, card_record_digest=card_record_digest,
+                              card_pin_tuple=card_pin_tuple, effective_card_pin=effective_card_pin, card_lines_of=card_lines_of,
+                              BASELINE_KIND=BASELINE_KIND,
                               CARD_FIELDS=CARD_FIELDS, card_registry_fingerprint=card_registry_fingerprint,
                               kms_registry_digest=kms_registry_digest, kms_registry_files=kms_registry_files)
     with locked_kms_directory(directory, "trusted publication"):
@@ -2078,8 +2080,15 @@ def effective_card_pin(lines, root, pin):
             and (cards[0]["sequence"], cards[0]["digest"]) == pin)
 
 
+def load_card_facts(cards_path, release_paths):
+    with open(cards_path, "rb") as file:
+        cards = json.loads(file.read(1 << 20))
+    _exact(cards, CARD_FIELDS, "--cards")
+    return cards, release_from_imports(release_paths)
+
+
 def card_record(sealed_path, cards_path, release_paths, state_dir, out, stream, first=False, ask=_tty_ask, now=None, *,
-                registry_fingerprint=None):
+                registry_fingerprint=None, checked_facts=None):
     """Sign the next card-ceremony record with the root (the k offline shares on `stream`), as regalia-kms#403 and the
     marker agreed with regalia-kms-1e require (rc#111's writer requirements):
       * first=True (--first-card-record): the state directory holds no marker and no signing record; the marker
@@ -2159,12 +2168,10 @@ def card_record(sealed_path, cards_path, release_paths, state_dir, out, stream, 
     if update:
         require(registry_fingerprint == update["fingerprint"],
                 "card record must carry the latest KMS DKEK registry fingerprint; use the current primary registry")
-    with open(cards_path, "rb") as f:
-        cards = json.loads(f.read(1 << 20))
-    _exact(cards, CARD_FIELDS, "--cards")
+    cards, release = checked_facts if checked_facts is not None else load_card_facts(cards_path, release_paths)
     entry = {"alg": "ed25519", "key": root_hex}
     record = dict({k: cards[k] for k in CARD_FIELDS}, schema=SCHEMA_CARDS, event="card-ceremony", sequence=sequence, supersedes=supersedes,
-                  release_key=release_from_imports(release_paths), session=secrets.token_hex(16), root_entry=entry,
+                  release_key=release, session=secrets.token_hex(16), root_entry=entry,
                   root_fingerprint=root_fingerprint(entry), tool=card_record_tool(registry_fingerprint),
                   at=(now or datetime.datetime.now(datetime.timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ"))
     card_record_check(record)
@@ -2482,9 +2489,9 @@ def kms_pin_command(args):
             store.init()
             print("Initialized the independent pre-genesis publication directory.")
             return
-        if args.action == "adopt":
+        if args.action in ("adopt", "init-post-genesis"):
             with locked_kms_directory(registry, "trusted registry") as locked:
-                tip = store.adopt(args.chain, args.card_record, locked, args.expect_tip)
+                tip = store.adopt(args.chain, args.card_record, locked, args.expect_tip, first=args.action == "init-post-genesis")
             print(f"Recorded the independently confirmed current chain at epoch {tip['epoch']}.")
             return
         head = store.head()
@@ -2584,11 +2591,13 @@ def main(argv=None):
     actions = p.add_subparsers(dest="action", required=True)
     a = actions.add_parser("init", help="establish an empty publication directory before genesis")
     a.add_argument("--before-genesis", required=True, action="store_true")
-    a = actions.add_parser("adopt", help="record an independently confirmed chain tip")
-    a.add_argument("--chain", required=True, type=Path)
-    a.add_argument("--expect-tip", required=True, help="independently obtained current EPOCH:DIGEST")
-    a.add_argument("--card-record", required=True, type=Path)
-    a.add_argument("--registry", required=True, type=Path)
+    for action, description in (("adopt", "record an independently confirmed chain tip"),
+                                ("init-post-genesis", "establish the first pin for an existing post-genesis kit")):
+        a = actions.add_parser(action, help=description)
+        a.add_argument("--chain", required=True, type=Path)
+        a.add_argument("--expect-tip", required=True, help="independently obtained current EPOCH:DIGEST")
+        a.add_argument("--card-record", required=True, type=Path)
+        a.add_argument("--registry", required=True, type=Path)
     actions.add_parser("intent", help="record durable intent for the next pin advance")
     a = actions.add_parser("prepare", help="verify the successor card envelopes and stage a registry-only proposal")
     a.add_argument("--registry", required=True, type=Path)
@@ -2716,7 +2725,7 @@ def main(argv=None):
                     store = stack.enter_context(locked_kms_pin_store(args.pin_dir, root, args.tool_root, args.tool_digest,
                                                                     separate_from=(args.kms_dkek_registry, args.state_dir)))
                     if store.head()["epoch"]:
-                        pin = bound_kms_pin(store, args.chain, args.kms_dkek_registry)
+                        pin = bound_kms_pin(store, args.chain, args.kms_dkek_registry, allow_unenrolled=True)
                     else:
                         require(not args.chain, "adopt the independently current chain before opening post-genesis KMS state")
                     sessions, newest = state_open(args.state_dir, args.sealed, args.session, args.compare, pin,
@@ -2785,7 +2794,7 @@ def main(argv=None):
         elif args.command == "card-record":
             require(args.cards, "--cards is required")
             with ExitStack() as stack:
-                fingerprint, pending, state = None, None, args.state_dir
+                fingerprint, pending, checked_facts, state = None, None, None, args.state_dir
                 if args.kms_dkek_registry:
                     root = sealed_root(args.sealed)
                     store = stack.enter_context(locked_kms_pin_store(args.pin_dir, root, args.tool_root, args.tool_digest,
@@ -2797,10 +2806,6 @@ def main(argv=None):
                         pending = store.pending_bundle(head)
                         require(not (pending / "manifest-proposal.json").exists() and not any(pending.glob("card-envelope-*.json")),
                                 "finish the staged pin advance before signing another card record")
-                        with open(args.cards, "rb") as file:
-                            require(json.loads(file.read(1 << 20)) == {key: old[key] for key in CARD_FIELDS}
-                                    and release_from_imports(args.release_import) == old["release_key"],
-                                    "pin advance cannot change card policy facts")
                     elif not args.first_card_record:
                         require(not after_genesis(kms_live_state(state, root)),
                                 "adopt the independently current chain before signing a post-genesis KMS card record")
@@ -2809,11 +2814,21 @@ def main(argv=None):
                     _fsync_dir(registry)
                     if pending is not None:
                         require(fingerprint == head["target"], "registry differs from the publication intent")
+                        check_place(args.out)
+                        previous = store.recover_signed_card(pending, args.out, old, kms_live_state(state, root), fingerprint)
+                        if previous is not None:
+                            record, path = previous
+                            print(f"RECOVERED card record {record['sequence']} from {path}. No new signature was made.")
+                            return 0
+                        checked_facts = load_card_facts(args.cards, args.release_import)
+                        require(checked_facts == ({key: old[key] for key in CARD_FIELDS}, old["release_key"]),
+                                "pin advance cannot change card policy facts")
                 record, path, recovered = card_record(args.sealed, args.cards, args.release_import, state, args.out,
-                                                      sys.stdin, args.first_card_record, registry_fingerprint=fingerprint)
+                                                      sys.stdin, args.first_card_record, registry_fingerprint=fingerprint,
+                                                      checked_facts=checked_facts)
                 if pending is not None:
-                    with open(path, "rb") as file:
-                        store.store(pending / f"card-envelope-{record['sequence']}.json", json.loads(file.read(1 << 20)))
+                    require(store.recover_signed_card(pending, args.out, old, kms_live_state(state, root), fingerprint) is not None,
+                            "the released card is not a successor of the current pin")
             if recovered:
                 print("RELEASED card record %d left by the last run (it crashed after the log line): %s. Nothing new was signed; "
                       "run again to sign the next" % (record["sequence"], path))

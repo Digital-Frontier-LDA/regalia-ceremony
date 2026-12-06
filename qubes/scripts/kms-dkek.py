@@ -2,6 +2,7 @@
 """Mint, back up and restore one OpenSC DKEK domain per opaque KMS device ID."""
 
 import argparse
+import ctypes
 import fcntl
 import getpass
 import hashlib
@@ -534,32 +535,40 @@ def media_destinations(args, stack):
     return destinations
 
 
+def check_share_fd(fd):
+    status = os.fstat(fd)
+    require(stat.S_ISREG(status.st_mode) and status.st_uid == os.geteuid() and stat.S_IMODE(status.st_mode) == 0o600,
+            "custody file must have effective mode 0600 and be owned by this user")
+
+
 def write_share(path, doc):
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "w", encoding="ascii") as file:
-        try:
-            status = os.fstat(file.fileno())
-            require(stat.S_ISREG(status.st_mode) and status.st_uid == os.geteuid()
-                    and stat.S_IMODE(status.st_mode) == 0o600,
-                    "custody file must have effective mode 0600 and be owned by this user")
-        except (OSError, offline.Refused):
-            path.unlink()
-            sync_directory(path.parent)
-            raise
-        file.write(json.dumps(doc, sort_keys=True) + "\n")
-        file.flush()
-        os.fsync(file.fileno())
+    # Linux RENAME_NOREPLACE publishes atomically without requiring hard-link support on custody media.
+    rename = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+    require(rename is not None, "custody share publication requires Linux renameat2 support")
+    at_fdcwd, noreplace = -100, 1
+    data = (json.dumps(doc, sort_keys=True) + "\n").encode("ascii")
+    fd, temporary = tempfile.mkstemp(prefix=".kms-dkek-share-", dir=path.parent)
+    scratch = Path(temporary)
+    try:
+        check_share_fd(fd)
+        if os.write(fd, data) != len(data):
+            raise OSError("incomplete custody share write")
+        os.fsync(fd)
+        if rename(at_fdcwd, os.fsencode(scratch), at_fdcwd, os.fsencode(path), noreplace) != 0:
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error))
+    finally:
+        os.close(fd)
+        scratch.unlink(missing_ok=True)
     sync_directory(path.parent)
 
 
 def sync_existing_share(path, doc):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as file:
-        status = os.fstat(file.fileno())
-        require(stat.S_ISREG(status.st_mode) and status.st_uid == os.geteuid()
-                and stat.S_IMODE(status.st_mode) == 0o600,
-                "custody file must have effective mode 0600 and be owned by this user")
-        require(json.loads(file.read(16_385)) == doc, "custody destination already contains a different share")
+        check_share_fd(file.fileno())
+        data = file.read(16_385)
+        require(len(data) <= 16_384 and json.loads(data) == doc, "custody destination already contains a different share")
         os.fsync(file.fileno())
     sync_directory(path.parent)
 
@@ -628,8 +637,8 @@ def reconcile(args, record, pending):
     target = serial_digest(args.serial)
     close_unbacked = args.disposition == "retire-unbacked"
     if close_unbacked:
-        require(not pending and record.get("backed_up") is False and record["replacement"] is None
-                and not record["retired"], "only an activated original with no verified backup can be retired this way")
+        require(not pending and record.get("backed_up") is False and record["replacement"] is None,
+                "only an active token with no verified backup and no pending replacement can be retired this way")
     reserved = record["token"] if pending or close_unbacked else record["replacement"]
     require(reserved == target, "serial does not identify this device's pending target")
     status = ""

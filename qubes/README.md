@@ -190,8 +190,10 @@ a rebuild's record) is burned on each archive disc and committed to `hsm-backups
   correction, and type the last count that step w printed for a burned disc. Do not type a number no disc holds.
 - **Two discs that disagree** (a fork), or a lost state: `offline-keys.py card-record --rebuild-from-disc`
   (regalia-kms#406). Use the independent trusted `--pin-dir` to establish the current phase
-  for every rebuild. After genesis verify the current chain against that directory even when
-  the card envelope predates KMS registry enrollment.
+  for every rebuild and signing-state reopen. After genesis verify the current chain against
+  that directory even when the card envelope predates KMS registry enrollment. Use the
+  [first publication pin procedure](recovery/RECOVERY-TECHNICAL.md#first-publication-pin-for-an-existing-post-genesis-kit)
+  if the kit predates publication directories.
 - **Comparing other discs at step t:** the newest disc's files are copied into a new 0700 directory, but each disc
   given to compare is read where it is mounted, and its `state/` must belong to the user running the ceremony, with
   mode 0700 (`state-open` refuses anything else; nothing is signed). The archive burns it that way (`umask 077`,

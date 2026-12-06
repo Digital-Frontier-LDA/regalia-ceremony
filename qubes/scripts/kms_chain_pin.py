@@ -110,10 +110,13 @@ class PinStore:
                          "invalid preceding registry fingerprint")
         return document
 
+    def empty_head(self):
+        return {"root": self.root, "epoch": 0, "digest": "", "bundle": "", "pending": "", "target": "",
+                "previous_registry": ""}
+
     def init(self):
         self.require(not list(self.directory.iterdir()), "initialize only an empty trusted publication directory")
-        self.store(self.directory / HEAD, {"root": self.root, "epoch": 0, "digest": "", "bundle": "", "pending": "",
-                                          "target": "", "previous_registry": ""})
+        self.store(self.directory / HEAD, self.empty_head())
 
     def verify_chain(self, path):
         return self.verify_chain_bytes(read_bytes(path))
@@ -223,9 +226,13 @@ class PinStore:
         self.require(self.offline.kms_registry_files(registry) == files, "registry snapshot failed readback")
         self.offline._fsync_dir(bundle)
 
-    def adopt(self, chain_path, card_path, registry, expected_tip):
+    def adopt(self, chain_path, card_path, registry, expected_tip, *, first=False):
         self.require_persistent()
-        head = self.head()
+        if first:
+            self.require(not os.path.lexists(self.directory / HEAD), "the trusted publication directory is already established")
+            head = self.empty_head()
+        else:
+            head = self.head()
         self.require(not head["pending"], "finish the staged pin advance before adopting another chain")
         chain, tip = self.verify_chain(chain_path)
         digest = manifest_digest(tip)
@@ -242,6 +249,9 @@ class PinStore:
         if tip["epoch"] == head["epoch"]:
             return tip             # Keep the existing bundle and any admission readback for this exact tip.
         bundle = self.directory / f"adopt-{tip['epoch']}-{digest}"
+        if first:
+            self.require(all(path == bundle for path in self.directory.iterdir()),
+                         "initialize only an empty publication directory or retry its exact staged first pin")
         bundle.mkdir(mode=0o700, exist_ok=True)
         self.offline._state_dir_info(bundle)
         self.store(bundle / CHAIN, chain)
@@ -291,6 +301,37 @@ class PinStore:
             self.require(all(checked[key] == old[key] for key in facts), "pin advance cannot change card policy facts")
             record = checked
         return record
+
+    def recover_signed_card(self, bundle, out, old, lines, registry_digest):
+        """Finish staging a card the live log already names, without asking for the quorum again."""
+        pin = self.offline.card_pin_tuple(old)
+        if self.offline.effective_card_pin(lines, self.root, pin):
+            return None
+        cards = self.offline.card_lines_of(lines, self.root)
+        self.require(len(cards) >= 2, "live signing state does not continue the current pinned card record")
+        predecessor, last = cards[-2:]
+        baseline = cards[0]
+        rebuilt = (len(cards) == 3 and baseline["kind"] == self.offline.BASELINE_KIND and baseline["source"] == "chain"
+                   and (baseline["sequence"], baseline["digest"]) == pin)
+        self.require((predecessor["sequence"], predecessor["digest"]) == pin or rebuilt,
+                     "live signing state does not continue the current pinned card record")
+        sequence = pin[0] + (2 if rebuilt else 1)
+        self.require(last["sequence"] == sequence, "live signing state already advanced beyond the expected card successor")
+        released = Path(out) / f"card-record-{sequence}.record.json"
+        pending = Path(out) / f"card-record-{sequence}.pending.json"
+        paths = [path for path in (released, pending) if os.path.lexists(path)]
+        self.require(len(paths) == 1, "the exact signed card successor is unavailable; recover it from the original output before retrying")
+        document = json.loads(read_bytes(paths[0], 1 << 20))
+        record = self.card(document, last)
+        facts = self.offline.CARD_FIELDS + ("release_key",)
+        self.require(record["supersedes"] == predecessor["digest"] and all(record[key] == old[key] for key in facts)
+                     and self.offline.card_registry_fingerprint(record) == registry_digest,
+                     "the signed card successor differs from the current card facts, predecessor or registry intent")
+        if paths[0] == pending:
+            os.rename(pending, released)
+        self.offline._fsync_dir(out)
+        self.store(bundle / f"card-envelope-{sequence}.json", document)
+        return record, released
 
     def prepare(self, head, registry, card_paths):
         bundle = self.pending_bundle(head)

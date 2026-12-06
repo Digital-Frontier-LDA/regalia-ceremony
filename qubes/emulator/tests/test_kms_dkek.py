@@ -369,9 +369,12 @@ exec "$TEST_HSM_MODEL" "$@"
         for field in ("mode", "owner"):
             empty_sizes = []
 
+            def share_output(path):
+                return path.parent == target.parent and (path == target or path.name.startswith(".kms-dkek-share-"))
+
             def effective_fstat(fd, field=field):
                 status = list(real_fstat(fd))
-                if Path(os.readlink(f"/proc/self/fd/{fd}")) == target:
+                if share_output(Path(os.readlink(f"/proc/self/fd/{fd}"))):
                     if field == "mode":
                         status[0] |= 0o044
                     else:
@@ -379,7 +382,7 @@ exec "$TEST_HSM_MODEL" "$@"
                 return os.stat_result(status)
 
             def observe_unlink(path, *args, empty_sizes=empty_sizes, **kwargs):
-                if path.resolve() == target:
+                if share_output(path.resolve()) and path.exists():
                     empty_sizes.append(path.stat().st_size)
                 return real_unlink(path, *args, **kwargs)
 
@@ -874,6 +877,31 @@ if [ "$*" = "-4 route show default" ]; then printf 'default dev test0\\n'; fi
         self.assertFalse(stage.exists())
         self.assertTrue(self.kms.read_json(self.registry / f"{DEVICE_A}.json")["backed_up"])
 
+    def test_partial_share_write_never_publishes_final_name(self):
+        record = self.setup_record()
+        stage = self.stage(record)
+        real_write = os.write
+
+        def partial_write(fd, data):
+            path = Path(os.readlink(f"/proc/self/fd/{fd}"))
+            if path.parent == self.media[1]:
+                return real_write(fd, data[:len(data) // 2])
+            return real_write(fd, data)
+
+        with (self.fake_volumes(), patch.object(os, "write", side_effect=partial_write),
+              self.assertRaisesRegex(OSError, "incomplete custody share write")):
+            self.kms.backup(self.backup_args(), record)
+        saved = self.media[0] / f"{DEVICE_A}.dkek-share"
+        first_share = saved.read_bytes()
+        self.assertEqual(list(self.media[1].iterdir()), [])
+        self.assertTrue(stage.is_file())
+        self.assertEqual(self.kms.read_json(self.registry / f"{DEVICE_A}.json"), record)
+        with self.fake_volumes():
+            self.kms.backup(self.backup_args(), record)
+        self.assertFalse(stage.exists())
+        self.assertEqual(saved.read_bytes(), first_share)
+        self.assertTrue(self.kms.read_json(self.registry / f"{DEVICE_A}.json")["backed_up"])
+
     def test_zero_kcv_blocks_publication_and_backup(self):
         self.prepare("TESTA")
         self.mint(TEST_REPLAY=self.replay(self.blob), EMU_SCHSM_ZERO_KCV="1", refusal="all-zero")
@@ -959,6 +987,33 @@ if [ "$*" = "-4 route show default" ]; then printf 'default dev test0\\n'; fi
         published = json.loads((self.registry / f"{DEVICE_A}.json").read_bytes())
         self.assertEqual(published["token"], self.kms.serial_digest("TESTC"))
         self.assertEqual(set(published["retired"]), {self.kms.serial_digest("TESTA"), self.kms.serial_digest("TESTB")})
+
+    def test_retire_unbacked_keeps_abandoned_replacement_reserved(self):
+        record = self.setup_record()
+        paths = self.share_files(record)
+        self.prepare("TESTA", active=True)
+        self.prepare("TESTB")
+        self.restore(paths[:4], TEST_IMPORT="before", refusal="OpenSC operation failed")
+        self.reconcile("retire-unbacked", token="TESTA", refusal="no verified backup")
+        self.reconcile("retire")
+        for path in paths:
+            path.unlink()
+        self.reconcile("retire-unbacked", token="TESTA")
+        active, pending, reserved = self.kms.registry_records(self.registry)
+        self.assertFalse(active or pending)
+        self.assertEqual(reserved["closed_devices"], {DEVICE_A})
+        self.assertEqual(reserved["token"], {self.kms.serial_digest("TESTA"), self.kms.serial_digest("TESTB")})
+        self.assertEqual(reserved["domain"], {record["domain"][:16]})
+        self.assertEqual(reserved["prime"], {record["prime"]})
+
+    def test_unknown_backup_cannot_be_retired_as_unbacked(self):
+        record = self.record()
+        del record["backed_up"]
+        self.install_record(f"{DEVICE_A}.json", record)
+        before = self.snapshot()
+        self.reconcile("retire-unbacked", token="TESTA", TEST_CARD_CONTACT=str(self.contacts), refusal="no verified backup")
+        self.assertEqual(self.snapshot(), before)
+        self.assertFalse(self.contacts.exists())
 
     def test_reconcile_unavailable_mint_keeps_tombstone(self):
         self.prepare("TESTA")
@@ -1363,10 +1418,13 @@ if [ "$*" = "-4 route show default" ]; then printf 'default dev test0\\n'; fi
                       refusal="live registry journal does not match the independent publication intent")
             self.assertEqual(self.snapshot(), before)
             self.assertFalse(self.contacts.exists())
+        def sign_card_command(output=out):
+            return ["card-record", "--sealed", sealed, "--pin-dir", self.pin_dir, "--out", output,
+                    "--cards", cards, "--release-import", imports[0], "--release-import", imports[1],
+                    "--state-dir", self.state, "--kms-dkek-registry", self.registry, *tools]
+
         def sign_card(output=out):
-            return self.offline_command(["card-record", "--sealed", sealed, "--pin-dir", self.pin_dir, "--out", output,
-                                         "--cards", cards, "--release-import", imports[0], "--release-import", imports[1],
-                                         "--state-dir", self.state, "--kms-dkek-registry", self.registry, *tools], shares=shares,
+            return self.offline_command(sign_card_command(output), shares=shares,
                                         confirmation=(b"Type the sequence", rb"CARD RECORD (\d+).*?\bdigest ([0-9a-f]{64})"))
 
         def sign_membership(output=out):
@@ -1374,11 +1432,48 @@ if [ "$*" = "-4 route show default" ]; then printf 'default dev test0\\n'; fi
                                         shares=shares, confirmation=(b"type the new epoch",
                                                                       rb"epoch \d+ -> (\d+), manifest digest ([0-9a-f]{64})"))
 
-        output = sign_card()
-        self.assertIn(f"CARD RECORD {next_sequence} SIGNED", output)
         next_card = published
-        pending_refusals()
         stage = self.pin_dir / json.loads((self.pin_dir / "current.json").read_bytes())["pending"]
+        with self.subTest("checked card facts survive input replacement and released envelope resumes without signing"):
+            fact_path = Path(imports[0])
+            original_fact = fact_path.read_bytes()
+            fsync_dir = ok._fsync_dir
+            real_signer = ok.card_record
+
+            def changed_input(*args, **kwargs):
+                fact_path.write_text(json.dumps(dict(json.loads(original_fact), serial="99999999")))
+                return real_signer(*args, **kwargs)
+
+            def confirm(_):
+                digest = next(line.split()[1] for line in shown.getvalue().splitlines() if line.startswith("  digest "))
+                return f"{next_sequence} {digest[:8]}"
+
+            def fail_after_release(path):
+                if Path(path) == Path(out) and next_card.is_file():
+                    raise OSError("interrupted after card release")
+                fsync_dir(path)
+
+            before_log = log.read_bytes()
+            with (patch.dict(os.environ, self.env), patch.object(sys, "stdin", io.StringIO(shares)),
+                  patch.object(ok, "_fsync_dir", side_effect=fail_after_release), redirect_stderr(io.StringIO()) as shown,
+                  patch.object(real_signer, "__defaults__", (False, confirm, None)),
+                  patch.object(ok, "card_record", side_effect=changed_input)):
+                self.assertEqual(ok.main(list(map(str, sign_card_command()))), 1)
+                self.assertIn("interrupted after card release", shown.getvalue())
+            fact_path.write_bytes(original_fact)
+            document = self.kms.read_json(next_card)
+            self.assertEqual(document["record"]["release_key"], old_record["release_key"])
+            self.assertFalse((stage / f"card-envelope-{next_sequence}.json").exists())
+            released_log = log.read_bytes()
+            self.assertEqual(len(released_log.splitlines()), len(before_log.splitlines()) + 1)
+            missing = self.root / "held-released-successor.json"
+            next_card.rename(missing)
+            self.offline_command(sign_card_command(), refusal="exact signed card successor is unavailable")
+            self.assertEqual(log.read_bytes(), released_log)
+            missing.rename(next_card)
+            self.assertIn("RECOVERED card record", self.offline_command(sign_card_command()))
+            self.assertEqual(log.read_bytes(), released_log)
+        pending_refusals()
         self.assertEqual(json.loads((stage / f"card-envelope-{next_sequence}.json").read_bytes()), self.kms.read_json(next_card))
 
         successor_fork = self.root / "same-sequence-card.json"
@@ -1479,6 +1574,43 @@ if [ "$*" = "-4 route show default" ]; then printf 'default dev test0\\n'; fi
                 self.assertFalse(guided.exists())
                 self.assertEqual(archive_log.read_bytes(), before_archive)
 
+                with self.subTest("first publication pin verifies current evidence and pre-enrollment reopen"):
+                    empty_registry = self.root / "legacy-empty-registry"
+                    empty_registry.mkdir(mode=0o700)
+                    first_pin = self.root / "first-post-genesis-pin"
+                    first_pin.mkdir(mode=0o700)
+                    init = ["kms-pin", "--pin-dir", first_pin, "--sealed", sealed, *tools, "init-post-genesis"]
+                    current_head = json.loads((self.pin_dir / "current.json").read_bytes())
+                    init_archive = [*init, "--chain", legacy_chain, "--card-record", legacy_card, "--registry", empty_registry,
+                                    "--expect-tip"]
+                    self.offline_command([*init_archive, f"{current_head['epoch']}:{current_head['digest']}"],
+                                         refusal="independently supplied current tip")
+                    self.assertEqual(list(first_pin.iterdir()), [])
+                    legacy_digest = self.kms.offline.kms_registry_digest({})
+                    manifest_digest = hashlib.sha256(json.dumps(legacy_manifest, ensure_ascii=True, sort_keys=True,
+                                                               separators=(",", ":")).encode()).hexdigest()
+                    self.offline_command([*init_archive, f"1:{manifest_digest}"])
+                    initial_pointer = (first_pin / "current.json").read_bytes()
+                    self.offline_command([*init_archive, f"1:{manifest_digest}"], refusal="publication directory is already established")
+                    self.assertEqual((first_pin / "current.json").read_bytes(), initial_pointer)
+                    self.assertEqual(self.kms.registry_digest(empty_registry), legacy_digest)
+                    new_state = self.root / "pre-enrollment-rebuild"
+                    new_state.mkdir(mode=0o700)
+                    legacy_output = self.root / "pre-enrollment-output"
+                    legacy_output.mkdir(mode=0o700)
+                    self.offline_command(["card-record", "--rebuild-from-disc", legacy_card, "--sealed", sealed,
+                                          "--state-dir", new_state, "--out", legacy_output, "--pin-dir", first_pin,
+                                          "--chain", legacy_chain, *tools], shares=shares,
+                                         confirmation=(b"Type the new sequence", rb"superseded by (\d+),.*?\bdigest ([0-9a-f]{64})"))
+                    restored_log = new_state / ok.SIGNING_RECORD
+                    restored = restored_log.read_bytes()
+                    opening = ["state-open", "--sealed", sealed, "--state-dir", new_state, "--session", "0", "--chain",
+                               legacy_chain, "--pin-dir", first_pin, *tools]
+                    self.offline_command([*opening, "--kms-dkek-registry", self.registry], refusal="verified pinned card fingerprint")
+                    self.assertEqual(restored_log.read_bytes(), restored)
+                    self.offline_command([*opening, "--kms-dkek-registry", empty_registry])
+                    self.assertEqual(len(restored_log.read_bytes().splitlines()), len(restored.splitlines()) + 1)
+
         fork = self.root / "same-epoch-chain.json"
         self.kms.write_json(fork, [manifest_envelope(first), manifest_envelope(dict(candidate, issued_at="2026-10-04T10:00:00Z"))])
         verify(self.registry, next_card, fork, refusal="independently current tip")
@@ -1495,6 +1627,11 @@ if [ "$*" = "-4 route show default" ]; then printf 'default dev test0\\n'; fi
                         self.pin_dir, "--kms-dkek-registry", self.registry, *tools]
         self.offline_command(open_command, refusal="post-genesis KMS recovery needs --chain")
         self.offline_command([*open_command, "--chain", old_chain], refusal="independently current tip")
+        restored_log = rebuilt / ok.SIGNING_RECORD
+        before_open = restored_log.read_bytes()
+        wrong_registry = [old_copy if item == self.registry else item for item in open_command]
+        self.offline_command([*wrong_registry, "--chain", actual_chain], refusal="verified pinned card fingerprint")
+        self.assertEqual(restored_log.read_bytes(), before_open)
         self.offline_command([*open_command, "--chain", actual_chain])
 
         # A failed or stalled admission leaves custody on the previous copies.

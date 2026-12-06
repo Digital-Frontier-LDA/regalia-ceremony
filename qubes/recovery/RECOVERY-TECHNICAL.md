@@ -174,7 +174,7 @@ separate. Use the offline ceremony environment with swap off and keep the DKEK m
 the KMS hosts.
 
 **Before initializing either token**, confirm it is a SmartCard-HSM with firmware that reports
-the actual nonzero, eight-byte DKEK key check value (KCV) through OpenSC after import. A firmware
+the actual nonzero, eight-byte DKEK key check value (KCV) from the card after import. A firmware
 version that returns all zeros, including the documented Pico HSM 6.6 case, is unsupported for
 this procedure. The shared KCV parser treats zero as missing evidence. The funding recovery
 drill can prove a domain by unwrapping its carrier key. This ceremony step has no equivalent
@@ -214,10 +214,31 @@ pin_command=(python3 -Es ./offline-keys.py kms-pin --pin-dir "$pin_dir" --sealed
   --registry "$registry" --expect-tip "$independent_epoch_and_digest"
 ```
 
-If the chain already pins a card record without a registry fingerprint, adopt it with an
+### First publication pin for an existing post-genesis kit
+
+Use this procedure for a kit that reached genesis before it had a publication directory.
+Take the current epoch and full manifest digest from the independently verified fleet or
+ceremony master record. Obtain the chain and matching signed card envelope separately. On
+the trusted kit volume create a private 0700 directory, separate from the registry and
+signing state, then run:
+
+```bash
+"${pin_command[@]}" init-post-genesis --chain "$current_chain" --card-record "$current_card_record" \
+  --registry "$registry" --expect-tip "$independent_epoch_and_digest"
+```
+
+The command verifies the current tip, pinned envelope and registry before establishing the
+pin. It refuses to overwrite an existing pin. If a previously established directory is lost,
+restore the trusted publication directory and verify it against independently retained current
+tip evidence. If that directory or evidence cannot be recovered, stop before reopening or
+rebuilding signing state.
+
+If the chain already pins a card record without a registry fingerprint, use an
 empty primary registry. Use `"${pin_command[@]}" intent` before signing its first successor
 with that empty registry, then prepare, sign and publish the advance. Complete enrollment
 before minting or recovering a KMS device.
+
+### Finalize a registry change
 
 Schedule a maintenance window for every post-commissioning finalization, including restore,
 retirement, reconciliation and any later backup. Commissioning finalizations run before
@@ -242,7 +263,10 @@ Finish each registry change in this order.
    Use the command below with the current card facts and release-import records.
    Supply the signing quorum on standard input and confirm the new sequence and digest
    at the terminal. After genesis, pass the same verifier flags. The signer also retains
-   the signed envelope in the durable pending bundle.
+   the signed envelope in the durable pending bundle. If it stops after appending the
+   card record but before staging the envelope, rerun with the original output directory.
+   The signer verifies and stages the exact envelope without collecting the quorum again.
+   If the exact envelope is missing, restore it from the original output before proceeding.
 3. After genesis, prepare the pin advance and sign the next membership epoch with the
    offline root quorum. Confirm that epoch and digest at the terminal. Read back the
    signed successor, then publish the exact staged chain, envelope and registry.
@@ -348,14 +372,18 @@ readback for that tip. A rebuilt log preserves the authenticated
 chain-pinned record as its effective baseline when reopening. The rebuild record and its
 immediate successor must be intact. Use the current chain, publication directory and registry
 for both `offline-keys.py card-record --rebuild-from-disc` and `offline-keys.py state-open`.
-Every rebuild requires the independent trusted publication directory, including for card
-envelopes signed before registry enrollment. Use the sheet only when that directory confirms
-the kit is still pre-genesis. Sheet-only rebuild and no-chain open are refused after genesis.
+Every rebuild and signing-state reopen requires the independent trusted publication directory,
+including for card envelopes signed before registry enrollment. In guided restore, obtain that
+directory from the trusted kit. When the verified post-genesis record has no registry fingerprint,
+rebuild and reopen accept an empty directory or an omitted registry argument. Use the sheet
+only when the independent directory confirms the kit is still pre-genesis. Sheet-only rebuild
+and no-chain open are refused after genesis.
 
 1. **Mint.** Prepare the fresh target under the existing hardened initialization procedure
    (`hsm-init-hardened.sh`, retry reset off and `--dkek-shares 1`). Attach only that token and
-   check its reader and serial. The ceremony expects exactly one pending DKEK share and reads
-   back the KCV after import. It refuses registered IDs and tokens, duplicate sets and domains,
+   check its reader and serial. The ceremony uses `python3-pyscard` to check the token and its
+   one pending share, import, and read back the serial and KCV on one exclusive PC/SC connection.
+   Removing the card invalidates that connection. It refuses registered IDs and tokens, duplicate sets and domains,
    and targets carrying an active DKEK. It rejects the OpenSC leading-zero password case before
    reserving or importing a domain. The RAM journal holds the pending shares. The registry
    reserves the device, token, domain and set before any import. Only a verified KCV publishes
@@ -454,8 +482,9 @@ the kit is still pre-genesis. Sheet-only rebuild and no-chain open are refused a
      --reader "$reader" --serial "$token_serial" --disposition retire-unbacked "${verify_tools[@]}"
    ```
 
-   The command checks the attached token's identity and accepts an original activation
-   with an explicit uncompleted backup receipt. The retirement retains the old device ID,
+   The command checks the attached token's identity and accepts an active binding with an
+   explicit uncompleted backup receipt and no reserved replacement. A previously retired
+   replacement remains permanently reserved. The retirement retains the device ID, attached
    token, domain and share set in the registry. Sign the refreshed card record, verify and
    replace the recovery copies in the order above. Mint a new device ID on a different
    token, then complete and record its backup.
