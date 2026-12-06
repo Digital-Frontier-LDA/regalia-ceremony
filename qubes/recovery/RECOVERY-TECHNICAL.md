@@ -228,7 +228,11 @@ signing state, then run:
 ```
 
 The command verifies the current tip, pinned envelope and registry before establishing the
-pin. It refuses to overwrite an existing pin. If a previously established directory is lost,
+pin. If the final directory sync fails, repeat `init-post-genesis` with the same independently
+obtained tip, chain, envelope and registry. The exact retry re-verifies the first bundle and
+syncs the directory before reporting success. Same-tip `adopt` also syncs the directory, and
+reopen or rebuild requires that sync before updating signing state. Different evidence cannot
+overwrite an existing first pin. If a previously established directory is lost,
 restore the trusted publication directory and verify it against independently retained current
 tip evidence. If that directory or evidence cannot be recovered, stop before reopening or
 rebuilding signing state.

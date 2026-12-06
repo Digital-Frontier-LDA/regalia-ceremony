@@ -2550,6 +2550,8 @@ def bound_kms_pin(store, chain, registry, *, allow_unenrolled=False):
     else:
         require(allow_unenrolled and card_registry_fingerprint(record) is None,
                 "post-genesis KMS recovery needs --kms-dkek-registry for the pinned fingerprint")
+    # A pointer left visible by an interrupted publication must be durable before recovery proceeds.
+    _fsync_dir(store.directory)
     return card_pin_tuple(record)
 
 

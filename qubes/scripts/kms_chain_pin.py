@@ -228,15 +228,18 @@ class PinStore:
 
     def adopt(self, chain_path, card_path, registry, expected_tip, *, first=False):
         self.require_persistent()
-        if first:
-            self.require(not os.path.lexists(self.directory / HEAD), "the trusted publication directory is already established")
-            head = self.empty_head()
-        else:
-            head = self.head()
+        pointer = self.directory / HEAD
+        has_pointer = os.path.lexists(pointer)
+        head = self.empty_head() if first and not has_pointer else self.head()
         self.require(not head["pending"], "finish the staged pin advance before adopting another chain")
         chain, tip = self.verify_chain(chain_path)
         digest = manifest_digest(tip)
         self.require(expected_tip == f"{tip['epoch']}:{digest}", "membership chain does not match the independently supplied current tip")
+        bundle = self.directory / f"adopt-{tip['epoch']}-{digest}"
+        if first and has_pointer:
+            self.require((head["epoch"], head["digest"], head["bundle"]) == (tip["epoch"], digest, bundle.name)
+                         and set(self.directory.iterdir()) == {pointer, bundle},
+                         "the trusted publication directory is already established with different evidence")
         self.require(tip["epoch"] >= head["epoch"], "cannot move the trusted chain tip backward")
         if head["epoch"]:
             base, old_tip, _ = self.current(head)
@@ -247,8 +250,13 @@ class PinStore:
         files = self.offline.kms_registry_files(registry)
         self.check_registry(files, record, allow_empty=True)
         if tip["epoch"] == head["epoch"]:
-            return tip             # Keep the existing bundle and any admission readback for this exact tip.
-        bundle = self.directory / f"adopt-{tip['epoch']}-{digest}"
+            if first:
+                self.require(json.loads(read_bytes(bundle / CARD, 1 << 20)) == document
+                             and self.offline.kms_registry_files(bundle / REGISTRY) == files,
+                             "the existing first pin bundle differs from the supplied evidence")
+            # An earlier invocation can have replaced the pointer without syncing its directory.
+            self.offline._fsync_dir(pointer.parent)
+            return tip
         if first:
             self.require(all(path == bundle for path in self.directory.iterdir()),
                          "initialize only an empty publication directory or retry its exact staged first pin")
@@ -259,7 +267,7 @@ class PinStore:
         self.snapshot_registry(bundle, files)
         successor = dict(head, epoch=tip["epoch"], digest=digest, bundle=bundle.name)
         self.current(successor)
-        self.store(self.directory / HEAD, successor, replace=True)
+        self.store(pointer, successor, replace=True)
         return tip
 
     @staticmethod

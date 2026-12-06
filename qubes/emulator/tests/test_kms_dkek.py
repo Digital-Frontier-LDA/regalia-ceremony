@@ -1257,6 +1257,7 @@ if [ "$*" = "-4 route show default" ]; then printf 'default dev test0\\n'; fi
             return value
 
         self.setup_record()
+        reserved_record = self.setup_record(device=DEVICE_B, token="TESTC", pending_mint=True)
         material = self.signing_material()
         sealed, cards, imports, out, shares = material
         old_card = self.sign_registry(material, self.registry)
@@ -1589,10 +1590,45 @@ if [ "$*" = "-4 route show default" ]; then printf 'default dev test0\\n'; fi
                     legacy_digest = self.kms.offline.kms_registry_digest({})
                     manifest_digest = hashlib.sha256(json.dumps(legacy_manifest, ensure_ascii=True, sort_keys=True,
                                                                separators=(",", ":")).encode()).hexdigest()
-                    self.offline_command([*init_archive, f"1:{manifest_digest}"])
-                    initial_pointer = (first_pin / "current.json").read_bytes()
-                    self.offline_command([*init_archive, f"1:{manifest_digest}"], refusal="publication directory is already established")
-                    self.assertEqual((first_pin / "current.json").read_bytes(), initial_pointer)
+                    with self.subTest("first pin and same-tip adopt retry the final pointer sync"):
+                        pointer = first_pin / "current.json"
+                        real_sync = ok._fsync_dir
+
+                        def run_with_pointer_sync(argv, *, refusal=None, fail_sync=False, expect_sync=True):
+                            attempts = []
+
+                            def sync(path):
+                                if Path(path) == first_pin and pointer.is_file():
+                                    attempts.append(path)
+                                    if fail_sync:
+                                        raise OSError("interrupted after replacing current.json")
+                                real_sync(path)
+
+                            with (patch.dict(os.environ, self.env), patch.object(ok, "_fsync_dir", side_effect=sync),
+                                  redirect_stderr(io.StringIO()) as shown, redirect_stdout(io.StringIO())):
+                                self.assertEqual(ok.main(list(map(str, argv))), int(refusal is not None), shown.getvalue())
+                            if refusal:
+                                self.assertIn(refusal, shown.getvalue())
+                            self.assertEqual(bool(attempts), expect_sync)
+
+                        fault = "interrupted after replacing current.json"
+                        exact = [*init_archive, f"1:{manifest_digest}"]
+                        adopt_same_tip = ["adopt" if arg == "init-post-genesis" else arg for arg in exact]
+                        run_with_pointer_sync(exact, refusal=fault, fail_sync=True)
+                        initial_pointer = pointer.read_bytes()
+                        self.assertEqual(json.loads(initial_pointer)["digest"], manifest_digest)
+                        run_with_pointer_sync(exact, refusal=fault, fail_sync=True)
+                        run_with_pointer_sync(adopt_same_tip, refusal=fault, fail_sync=True)
+                        opening = ["state-open", "--sealed", sealed, "--state-dir", archive, "--session", "0", "--chain",
+                                   legacy_chain, "--pin-dir", first_pin, *tools]
+                        run_with_pointer_sync(opening, refusal=fault, fail_sync=True)
+                        self.assertEqual(archive_log.read_bytes(), before_archive)
+                        different = [*init, "--chain", actual_chain, "--card-record", next_card, "--registry", self.registry,
+                                     "--expect-tip", f"{current_head['epoch']}:{current_head['digest']}"]
+                        run_with_pointer_sync(different, refusal="already established with different evidence", expect_sync=False)
+                        run_with_pointer_sync(exact)
+                        run_with_pointer_sync(adopt_same_tip)
+                        self.assertEqual(pointer.read_bytes(), initial_pointer)
                     self.assertEqual(self.kms.registry_digest(empty_registry), legacy_digest)
                     new_state = self.root / "pre-enrollment-rebuild"
                     new_state.mkdir(mode=0o700)
@@ -1713,22 +1749,28 @@ if [ "$*" = "-4 route show default" ]; then printf 'default dev test0\\n'; fi
         print(f"KMS post-genesis finalization rehearsal: {time.monotonic() - started:.3f}s (synthetic admission readback)",
               flush=True)
         verify(preserved_copy, correction_card, correction_chain, refusal="verified pinned card fingerprint")
-        with self.subTest("pending custody rejects a superseded card pin with the same registry"):
+        with self.subTest("pending custody with a valid reservation refuses a superseded pin before card contact"):
             self.offline_command([*pin, "intent"])
             head = json.loads(head_path.read_bytes())
             self.assertEqual(head["target"], self.kms.registry_digest(self.registry))
-            state = self.state
-            options = ["--serial", "TESTC", "--disposition", "quarantine"]
+            self.prepare("TESTC")
+            reservation = self.registry / f"{DEVICE_B}.mint.json"
+            self.assertEqual(self.kms.read_json(reservation), reserved_record)
+            options = ["--reader", "0", "--serial", "TESTC", "--disposition", "retire"]
             with patch.object(self, "state", earlier_state):
                 before = self.snapshot()
-                self.ceremony("reconcile", DEVICE_B, options, chain_tools=tools, TEST_CARD_CONTACT=str(self.contacts),
+                self.ceremony("reconcile", DEVICE_B, options, token="TESTC", chain_tools=tools, TEST_CARD_CONTACT=str(self.contacts),
                               refusal="live signing state does not match the current pinned card record")
                 self.assertEqual(self.snapshot(), before)
-            with patch.object(self, "state", state):
-                self.ceremony("reconcile", DEVICE_B, options, chain_tools=tools,
-                              refusal="device has no entry in the registry")
             self.assertFalse(self.contacts.exists())
             self.assertEqual(json.loads(head_path.read_bytes()), head)
+            output = self.ceremony("reconcile", DEVICE_B, options, token="TESTC", chain_tools=tools,
+                                   TEST_CARD_CONTACT=str(self.contacts))
+            self.assertIn("one pending share", output)
+            self.assertEqual(self.contacts.read_text().splitlines(), ["pkcs15", "sc-hsm"])
+            self.assertFalse(reservation.exists())
+            retired = self.registry / f'{DEVICE_B}.{reserved_record["domain"][:16]}.retired.json'
+            self.assertEqual(self.kms.read_json(retired), reserved_record)
 
 
 if __name__ == "__main__":
