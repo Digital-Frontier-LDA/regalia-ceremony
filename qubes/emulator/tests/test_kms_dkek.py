@@ -1190,7 +1190,43 @@ if [ "$*" = "-4 route show default" ]; then printf 'default dev test0\\n'; fi
         self.offline_command([*pin, "intent"])
         pending_refusals()
         self.prepare("TESTA", active=True)
-        self.reconcile("retire-unbacked", token="TESTA", chain_tools=tools)
+        active = self.registry / f"{DEVICE_A}.json"
+        retired = self.registry / f'{DEVICE_A}.{self.kms.read_json(active)["domain"][:16]}.unbacked-retired.json'
+        staged = self.registry / self.kms.REGISTRY_UPDATE
+        log = self.state / ok.SIGNING_RECORD
+        before_log = log.read_bytes()
+        before_digest = self.kms.registry_digest(self.registry)
+        command = ["reconcile", "--registry", str(self.registry), "--state-dir", str(self.state), "--pin-dir",
+                   str(self.pin_dir), "--device", DEVICE_A, "--serial", "TESTA", "--reader", "0",
+                   "--disposition", "retire-unbacked", *tools]
+        old_umask = os.umask(0o077)
+        try:
+            with (patch.dict(os.environ, self.env_for("TESTA")),
+                  patch.object(ok, "note_kms_registry_update", side_effect=SystemExit("interrupted before live append")),
+                  self.assertRaisesRegex(SystemExit, "interrupted before live append")):
+                self.kms.main(command)
+        finally:
+            os.umask(old_umask)
+        authorized = json.loads((self.pin_dir / "current.json").read_bytes())["target"]
+        self.assertNotEqual(authorized, before_digest)
+        self.assertEqual(self.kms.registry_digest(self.registry), before_digest)
+        self.assertEqual(log.read_bytes(), before_log)
+        original = self.kms.read_json(staged)
+        self.kms.write_json(staged, dict(original, destination=original["destination"].replace(".json", ".other.json")),
+                            replace=True)
+        before = self.snapshot()
+        self.reconcile("retire-unbacked", token="TESTA", chain_tools=tools, TEST_CARD_CONTACT=str(self.contacts),
+                       refusal="staged registry write differs")
+        self.assertEqual(self.snapshot(), before)
+        self.kms.write_json(staged, original, replace=True)
+        self.reconcile("retire-unbacked", token="TESTA", chain_tools=tools, TEST_CARD_CONTACT=str(self.contacts),
+                       refusal="completed an interrupted registry write")
+        self.assertFalse(self.contacts.exists())
+        self.assertFalse(active.exists())
+        self.assertFalse(staged.exists())
+        self.assertEqual(self.kms.read_json(retired), original["record"])
+        self.assertEqual(self.kms.registry_digest(self.registry), authorized)
+        self.assertEqual(ok.kms_live_state(self.state, self.root_key)[-1]["fingerprint"], authorized)
         with patch.object(self, "registry", old_copy), patch.object(self, "state", old_log):
             before = self.snapshot()
             self.mint(resume=True, chain_tools=tools, TEST_CARD_CONTACT=str(self.contacts),
