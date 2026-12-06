@@ -1281,10 +1281,15 @@ if [ "$*" = "-4 route show default" ]; then printf 'default dev test0\\n'; fi
             self.offline_command([*pin, "publish"], refusal="exact staged proposal")
             self.assertEqual((self.pin_dir / "current.json").read_bytes(), before)
             envelope.write_bytes(original)
-            # Also lose chain-out between the two signer writes. Its verified
-            # envelope must reconstruct the exact staged chain at publication.
-            actual_chain.unlink()
+            # Interrupt chain-out partway through the write. Verification must
+            # leave the torn file intact, and publication must repair it.
+            complete = actual_chain.read_bytes()
+            torn = complete[:len(complete) // 2]
+            actual_chain.write_bytes(torn)
+            self.offline_command([*pin, "verify-pending"])
+            self.assertEqual(actual_chain.read_bytes(), torn)
             self.offline_command([*pin, "publish"])
+            self.assertEqual(json.loads(actual_chain.read_bytes()), json.loads(complete))
             verify(self.registry, next_card, actual_chain)
             verify(old_copy, old_card, old_chain, refusal="independently current tip")
             verify(old_copy, next_card, actual_chain, refusal="verified pinned card fingerprint")
