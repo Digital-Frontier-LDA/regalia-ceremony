@@ -1293,6 +1293,24 @@ if [ "$*" = "-4 route show default" ]; then printf 'default dev test0\\n'; fi
             shutil.copytree(stage / "registry", new_copy)
             verify(new_copy, next_card, actual_chain)
             verify(old_copy, next_card, actual_chain, refusal="verified pinned card fingerprint")
+            legacy = dict(old_record, sequence=1, supersedes="", tool=ok.TOOL)
+            legacy_card = self.root / "pre-enrollment-card.json"
+            self.kms.write_json(legacy_card, {"record": legacy,
+                                "signature": self.signing_key.sign(ok.CARD_RECORD_DOMAIN + ok.canonical(legacy)).hex()})
+            recovery = self.root / "legacy-rebuild"
+            recovery.mkdir(mode=0o700)
+            rebuild_legacy = ["card-record", "--sealed", sealed, "--out", out,
+                              "--rebuild-from-disc", legacy_card, "--state-dir", recovery]
+            old_outputs = set(Path(out).iterdir())
+            self.offline_command([*rebuild_legacy, "--before-genesis"], shares=shares,
+                                 refusal="rebuild needs the independent trusted --pin-dir")
+            self.offline_command([*rebuild_legacy, "--before-genesis", "--pin-dir", self.pin_dir], shares=shares,
+                                 refusal="sheet-only rebuild is refused after genesis")
+            self.offline_command([*rebuild_legacy, "--pin-dir", self.pin_dir, "--chain", actual_chain,
+                                  "--kms-dkek-registry", self.registry, *tools], shares=shares,
+                                 refusal="not the one the chain pins")
+            self.assertEqual(list(recovery.iterdir()), [])
+            self.assertEqual(set(Path(out).iterdir()), old_outputs)
 
         fork = self.root / "same-epoch-chain.json"
         self.kms.write_json(fork, [manifest_envelope(first), manifest_envelope(dict(candidate, issued_at="2026-10-04T10:00:00Z"))])
