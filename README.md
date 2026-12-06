@@ -135,17 +135,19 @@ What has and has not been proven on hardware is in [`qubes/PROOF-OF-WORKS.md`](q
 - **The laptop-side YubiKeys (D30):**
   - The owner cards' keys (ADR-0002 D30.7): `qubes/scripts/owner-cards.py` generates SIG, DEC and AUT on each card,
     has gpg build the certificate from them, writes the fingerprints back, sets touch fixed on all three and checks
-    each attestation, then joins both cards into the card record's input. It enrolled staging YubiKey 35718625
-    on 2026-10-05 (regalia-kms-24's bench, #111), after two runs that found and fixed real-card faults; not yet run on
-    the ceremony laptop or a production card. `ceremony.sh` step c runs it for both owner cards and joins them;
-    step k signs the card record from what steps c and r produce (#111).
-  - The release key's import onto the release cards is not implemented (#124).
-  - The card-ceremony record's rules and verifier are in review (#121). Its writer, `offline-keys.py card-record`, is
-    in review too. It signs inputs that no tool makes from the cards yet. A lost state directory is rebuilt from the
-    disc (regalia-kms#406); before genesis only the paper sheet bounds that.
+    each attestation, then joins both cards into the card record's input. It enrolled a bench card on 2026-10-05
+    (#111) after two runs that found and fixed real-card faults. Runs on the ceremony laptop and on a production card
+    are still pending. `ceremony.sh` step c runs it for both owner cards and joins them. Step k signs the card record
+    from what steps c and r produce (#111).
+  - `developer-keys.py release-import` and `ceremony.sh` step r implement import onto both release cards (#126, #132).
+    The tests use stand-in cards. D30.6 still requires hardware measurements before relying on the ceremony.
+    Real-card ownerauth verification and release import and touch measurements remain open (#123). The
+    touch-required `release-check` signature from each release card is still pending (#124).
+  - The card-ceremony record has a verifier (#121) and a writer, `offline-keys.py card-record` (#128). Step k invokes
+    the writer with the owner-card facts from step c and both release-card import records from step r. A lost state
+    directory is rebuilt from the disc (regalia-kms#406); before genesis only the paper sheet bounds that.
   - The owner cards' attestation certificates are produced and checked by `owner-cards.py` (each claim and key), and
     named in the card record by their DER's SHA-256; the chain to Yubico's root is regalia-kms's to check (#400).
-  - The release key's tool (#126) and its `ceremony.sh` step r are in review, modelled against a stand-in card only.
 - **Open issues in the existing tooling:**
   - Every emulator suite is now kept off the real pcscd. What remains open is stand-ins for `opensc-tool`,
     `pcsc_scan` and `gpg --card-status`, and a reader with a vendor-specific USB class going unseen by the
