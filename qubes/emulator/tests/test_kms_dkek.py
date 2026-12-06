@@ -1072,9 +1072,11 @@ if [ "$*" = "-4 route show default" ]; then printf 'default dev test0\\n'; fi
     def test_post_genesis_pin_advance_survives_publication_boundaries(self):
         checkout = Path(os.environ.get("REGALIA_KMS_DIR", "/nonexistent"))
         vectors = checkout / "tests/vectors/membership-v5.json"
-        if not vectors.is_file() and os.environ.get("REQUIRE_EMULATOR_DEPS") != "1":
-            self.skipTest("the pinned regalia-kms checkout is needed for the real membership verifier")
-        self.assertTrue(vectors.is_file())
+        if not vectors.is_file():
+            spec = importlib.util.spec_from_file_location("emulator_deps", Path(__file__).with_name("emulator_deps.py"))
+            deps = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(deps)
+            deps.skip_dep(self, "the pinned regalia-kms checkout is needed for the real membership verifier")
         ok = self.kms.offline
         tools = ["--tool-root", str(checkout), "--tool-digest", ok.tree_digest(checkout)]
         # Reuse an accepted synthetic single-node genesis from the real verifier's vectors.
