@@ -14,6 +14,7 @@ import io
 import json
 import os
 import pty
+import re
 import select
 import shutil
 import signal
@@ -24,7 +25,7 @@ import termios
 import time
 import unittest
 from argparse import Namespace
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -85,6 +86,7 @@ class KmsDkek(unittest.TestCase):
         self.root = Path(ram.name)
         self.registry = self.root / "registry"
         self.state = self.root / "state"
+        self.pin_dir = self.root / "publication"
         self.work = self.root / "work"
         self.bin = self.root / "bin"
         self.media = [self.root / str(index) for index in range(6)]
@@ -93,11 +95,13 @@ class KmsDkek(unittest.TestCase):
         self.transcription_patch = patch.object(self.kms, "verify_handwritten_forms", autospec=True)
         self.transcription = self.transcription_patch.start()
         self.addCleanup(self.transcription_patch.stop)
-        for directory in [self.registry, self.state, self.work, self.bin, *self.media]:
+        for directory in [self.registry, self.state, self.pin_dir, self.work, self.bin, *self.media]:
             directory.mkdir(mode=0o700)
         self.signing_key = Ed25519PrivateKey.from_private_bytes(b"\x42" * 32)
         self.root_key = self.signing_key.public_key().public_bytes_raw().hex()
         self.seed_signing_state(self.state)
+        with self.kms.offline.locked_kms_pin_store(self.pin_dir, self.root_key) as store:
+            store.init()
         self.env = dict(os.environ, CEREMONY_SIMULATE="1", CEREMONY_ALLOW_SWAP="1",
                         CEREMONY_THRESHOLD="4", CEREMONY_SHARES="6", EMU_SCHSM_OPENSC_PBE="1",
                         EMU_SCHSM_REAL="0", EMU_SCHSM_PWD_LEADING_BYTE="nonzero",
@@ -148,8 +152,10 @@ exec "$TEST_HSM_MODEL" "$@"
             (self.root / token / "dkek.active").write_bytes(DKEK)
             (self.root / token / "card.init").write_text("label=test\ndkek_shares_required=1\nimported=1\n")
 
-    def ceremony(self, step, device, args, token="TESTA", refusal=None, **extra):
+    def ceremony(self, step, device, args, token="TESTA", refusal=None, *, chain_tools=(), **extra):
         command = [SCRIPTS / "ceremony.sh", "kms-dkek", step, "--registry", self.registry]
+        if step != "fingerprint":
+            command.extend(("--pin-dir", self.pin_dir, *chain_tools))
         if step not in ("fingerprint", "verify-registry"):
             command.extend(("--device", device, "--state-dir", self.state))
         result = subprocess.run([*command, *args], env=self.env_for(token, **extra),
@@ -726,6 +732,7 @@ if [ "$*" = "-4 route show default" ]; then printf 'default dev test0\\n'; fi
         with patch.object(self, "registry", stale):
             before = self.snapshot()
             command = ["backup", "--registry", str(stale), "--device", DEVICE_A, "--state-dir", str(self.state),
+                       "--pin-dir", str(self.pin_dir),
                        "--work", str(self.work)]
             for path in self.media:
                 command.extend(("--media", str(path)))
@@ -942,7 +949,7 @@ if [ "$*" = "-4 route show default" ]; then printf 'default dev test0\\n'; fi
 
         # The hosted runner may have swap enabled. Only synthetic shares and keys
         # reach this signer, just as in the other emulator signing suites.
-        command = ["card-record", "--sealed", sealed, "--cards", cards, "--release-import", imports[0],
+        command = ["card-record", "--sealed", sealed, "--pin-dir", str(self.pin_dir), "--cards", cards, "--release-import", imports[0],
                    "--release-import", imports[1], "--kms-dkek-registry", str(registry), "--state-dir",
                    str(self.state), "--out", out]
         with (redirect_stderr(shown), redirect_stdout(output),
@@ -1001,6 +1008,238 @@ if [ "$*" = "-4 route show default" ]; then printf 'default dev test0\\n'; fi
         self.verify_copy(copy, current)
         self.kms.write_json(copy / f"{DEVICE_A}.json", dict(record, backed_up=False), replace=True)
         self.verify_copy(copy, current, refusal="registry fingerprint differs")
+
+    def offline_command(self, command, *, refusal=None, shares=None, confirmation=None):
+        argv = [sys.executable, "-Es", str(SCRIPTS / "offline-keys.py"), *map(str, command)]
+        if confirmation is None:
+            result = subprocess.run(argv, env=self.env, input=shares, capture_output=True, text=True, timeout=60, check=False)
+            status, shown = result.returncode, result.stdout + result.stderr
+        else:
+            # The root shares travel through stdin. Only the operator's public
+            # sequence/digest confirmation uses the child's controlling terminal.
+            read_fd, write_fd = os.pipe()
+            child, terminal = pty.fork()
+            if child == 0:
+                try:
+                    os.close(write_fd)
+                    os.dup2(read_fd, 0)
+                    os.close(read_fd)
+                    os.execve(sys.executable, argv, self.env)
+                finally:
+                    os._exit(127)
+            os.close(read_fd)
+            os.write(write_fd, shares.encode())
+            os.close(write_fd)
+            deadline = time.monotonic() + 90
+            transcript = bytearray()
+            prompted = False
+            try:
+                while time.monotonic() < deadline:
+                    self.assertTrue(select.select([terminal], [], [], max(0, deadline - time.monotonic()))[0],
+                                    "timed out waiting for signer")
+                    try:
+                        chunk = os.read(terminal, 4096)
+                    except OSError as error:
+                        if error.errno != errno.EIO:
+                            raise
+                        break
+                    if not chunk:
+                        break
+                    transcript.extend(chunk)
+                    if not prompted and confirmation[0] in transcript:
+                        match = re.search(confirmation[1], transcript, re.DOTALL)
+                        self.assertIsNotNone(match, "signer did not display the confirmation evidence")
+                        os.write(terminal, match[1] + b" " + match[2][:8] + b"\n")
+                        prompted = True
+                else:
+                    self.fail("signer did not finish")
+                _, status = os.waitpid(child, 0)
+                child = None
+                status = os.waitstatus_to_exitcode(status)
+                shown = transcript.decode(errors="replace")
+            finally:
+                os.close(terminal)
+                if child is not None:
+                    os.kill(child, signal.SIGKILL)
+                    os.waitpid(child, 0)
+        if refusal:
+            self.assertNotEqual(status, 0, shown)
+            self.assertIn(refusal, shown)
+        else:
+            self.assertEqual(status, 0, shown)
+        return shown
+
+    def test_post_genesis_pin_advance_survives_publication_boundaries(self):
+        checkout = Path(os.environ.get("REGALIA_KMS_DIR", "/nonexistent"))
+        vectors = checkout / "tests/vectors/membership-v5.json"
+        if not vectors.is_file() and os.environ.get("REQUIRE_EMULATOR_DEPS") != "1":
+            self.skipTest("the pinned regalia-kms checkout is needed for the real membership verifier")
+        self.assertTrue(vectors.is_file())
+        ok = self.kms.offline
+        tools = ["--tool-root", str(checkout), "--tool-digest", ok.tree_digest(checkout)]
+        # Reuse an accepted synthetic single-node genesis from the real verifier's vectors.
+        cases = json.loads(vectors.read_bytes())["cases"]
+        example = next(case["envelope"]["manifest"] for case in cases if case["current"] is None
+                       and "accepted" in case and case["envelope"]["manifest"].get("topology", {}).get("profile") == "single-node")
+
+        def original_keys(value):
+            if isinstance(value, dict):
+                return {("key" if key == "public" else key): original_keys(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [original_keys(item) for item in value]
+            return value
+
+        self.setup_record()
+        material = self.signing_material()
+        sealed, cards, imports, out, shares = material
+        old_card = self.sign_registry(material, self.registry)
+        old_record = self.kms.read_json(old_card)["record"]
+        first = original_keys(example)
+        first["card_record"] = {"sequence": old_record["sequence"], "digest": ok.card_record_digest(old_record)}
+        first_digest = hashlib.sha256(json.dumps(first, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+        def manifest_envelope(manifest):
+            canonical = json.dumps(manifest, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode()
+            signature = self.signing_key.sign(b"regalia-membership/v1\0" + canonical).hex()
+            return {"manifest": manifest, "signature": {"signer": "root", "key": self.root_key, "sig": signature}}
+
+        old_chain = self.root / "genesis.json"
+        self.kms.write_json(old_chain, [manifest_envelope(first)])
+        old_copy = self.root / "old-custody"
+        shutil.copytree(self.registry, old_copy)
+        old_log = self.root / "old-live-log"
+        shutil.copytree(self.state, old_log)
+        pin = ["kms-pin", "--pin-dir", self.pin_dir, "--sealed", sealed, *tools]
+        chain_command = ["adopt", "--chain", old_chain, "--card-record", old_card, "--registry", self.registry, "--expect-tip"]
+        self.offline_command([*pin, *chain_command, "1:" + "0" * 64], refusal="independently supplied current tip")
+        self.offline_command([*pin, *chain_command, f"1:{first_digest}"])
+
+        def verify(copy, card, chain, refusal=None):
+            argv = ["--card-record", card, "--root-key", self.root_key, "--chain", chain]
+            with patch.object(self, "registry", copy):
+                return self.ceremony("verify-registry", DEVICE_A, argv, chain_tools=tools, refusal=refusal)
+
+        def rebuild(path, record, registry, *, chain=None, refusal=None):
+            source = ["--chain", chain, *tools] if chain else ["--before-genesis"]
+            return self.offline_command(["card-record", "--sealed", sealed, "--out", out,
+                                         "--rebuild-from-disc", record, "--state-dir", path, "--pin-dir", self.pin_dir,
+                                         "--kms-dkek-registry", registry, *source], refusal=refusal, shares=shares,
+                                        confirmation=(b"Type the new sequence", rb"superseded by (\d+),.*?\bdigest ([0-9a-f]{64})")
+                                        if not refusal else None)
+
+        # Leave a simulated interrupted rebuild of the first pinned record. Later
+        # present it with the newer verified chain and registry to isolate the retry guard.
+        stale_state = self.root / "earlier-rebuild"
+        stale_state.mkdir(mode=0o700)
+        rebuild(stale_state, old_card, old_copy, chain=old_chain)
+        next_sequence = old_record["sequence"] + 1
+        published = Path(out) / f"card-record-{next_sequence}.record.json"
+        interrupted = published.with_name(f"card-record-{next_sequence}.pending.json")
+        held = self.root / "earlier-rebuild-output.json"
+        published.rename(held)
+
+        @contextmanager
+        def no_log():
+            saved = self.root / "removed-live-log"
+            self.state.rename(saved)
+            try:
+                yield
+            finally:
+                saved.rename(self.state)
+
+        def pending_refusals():
+            with no_log():
+                verify(old_copy, old_card, old_chain, refusal="pin advance is pending")
+                self.offline_command([*pin, "publish"], refusal="No such file")
+
+        self.offline_command([*pin, "intent"])
+        pending_refusals()
+        self.prepare("TESTA", active=True)
+        self.reconcile("retire-unbacked", token="TESTA", chain_tools=tools)
+        with patch.object(self, "registry", old_copy), patch.object(self, "state", old_log):
+            before = self.snapshot()
+            self.mint(resume=True, chain_tools=tools, TEST_CARD_CONTACT=str(self.contacts),
+                      refusal="live registry journal does not match the independent publication intent")
+            self.assertEqual(self.snapshot(), before)
+            self.assertFalse(self.contacts.exists())
+        output = self.offline_command(["card-record", "--sealed", sealed, "--pin-dir", self.pin_dir, "--out", out,
+                                       "--cards", cards, "--release-import", imports[0], "--release-import", imports[1],
+                                       "--state-dir", self.state, "--kms-dkek-registry", self.registry, *tools], shares=shares,
+                                      confirmation=(b"Type the sequence", rb"CARD RECORD (\d+).*?\bdigest ([0-9a-f]{64})"))
+        self.assertIn(f"CARD RECORD {next_sequence} SIGNED", output)
+        next_card = published
+        pending_refusals()
+        stage = self.pin_dir / json.loads((self.pin_dir / "current.json").read_bytes())["pending"]
+        self.assertEqual(json.loads((stage / f"card-envelope-{next_sequence}.json").read_bytes()), self.kms.read_json(next_card))
+
+        successor_fork = self.root / "same-sequence-card.json"
+        fork_record = dict(old_record, session="e" * 32)
+        self.kms.write_json(successor_fork, {"record": fork_record,
+                            "signature": self.signing_key.sign(ok.CARD_RECORD_DOMAIN + ok.canonical(fork_record)).hex()})
+        self.offline_command([*pin, "prepare", "--registry", self.registry, "--successor", successor_fork],
+                             refusal="does not continue the current pin")
+        self.offline_command([*pin, "prepare", "--registry", old_copy, "--successor", next_card],
+                             refusal="registry differs from the publication intent")
+        self.offline_command([*pin, "prepare", "--registry", self.registry, "--successor", next_card])
+        proposal = stage / "manifest-proposal.json"
+        original = proposal.read_bytes()
+        altered = json.loads(original)
+        altered["owner_keys"] = []
+        proposal.write_text(json.dumps(altered))
+        self.offline_command([*pin, "sign", "--state-dir", self.state, "--out", out, "--who", "TEST"],
+                             refusal="staged proposal changes more than the card pin")
+        self.assertFalse((stage / "manifest-signed.json").exists())
+        proposal.write_bytes(original)
+        self.offline_command([*pin, "sign", "--state-dir", self.state, "--out", out, "--who", "TEST"],
+                             shares=shares, confirmation=(b"type the new epoch", rb"epoch \d+ -> (\d+), manifest digest ([0-9a-f]{64})"))
+        actual_chain = stage / "chain.json"
+        candidate = json.loads(actual_chain.read_bytes())[-1]["manifest"]
+        compare = {"epoch", "prev_digest", "issued_at", "card_record"}
+        self.assertEqual({key: value for key, value in candidate.items() if key not in compare},
+                         {key: value for key, value in first.items() if key not in compare})
+
+        with no_log():
+            self.offline_command([*pin, "verify-pending"])
+            verify(old_copy, old_card, old_chain, refusal="pin advance is pending")
+            envelope = stage / "manifest-signed.json"
+            original = envelope.read_bytes()
+            bad_envelope = json.loads(original)
+            bad_envelope["manifest"]["prev_digest"] = "0" * 64
+            envelope.write_text(json.dumps(bad_envelope))
+            before = (self.pin_dir / "current.json").read_bytes()
+            self.offline_command([*pin, "publish"], refusal="exact staged proposal")
+            self.assertEqual((self.pin_dir / "current.json").read_bytes(), before)
+            envelope.write_bytes(original)
+            # Also lose chain-out between the two signer writes. Its verified
+            # envelope must reconstruct the exact staged chain at publication.
+            actual_chain.unlink()
+            self.offline_command([*pin, "publish"])
+            verify(self.registry, next_card, actual_chain)
+            verify(old_copy, old_card, old_chain, refusal="independently current tip")
+            verify(old_copy, next_card, actual_chain, refusal="verified pinned card fingerprint")
+            verify(self.registry, old_card, actual_chain, refusal="not the verified chain's pinned record")
+            new_copy = self.root / "first-replaced-custody-copy"
+            shutil.copytree(stage / "registry", new_copy)
+            verify(new_copy, next_card, actual_chain)
+            verify(old_copy, next_card, actual_chain, refusal="verified pinned card fingerprint")
+
+        fork = self.root / "same-epoch-chain.json"
+        self.kms.write_json(fork, [manifest_envelope(first), manifest_envelope(dict(candidate, issued_at="2026-10-04T10:00:00Z"))])
+        verify(self.registry, next_card, fork, refusal="independently current tip")
+        held.rename(interrupted)
+        rebuild(stale_state, old_card, self.registry, chain=actual_chain, refusal="not the one the chain pins")
+        self.assertTrue(interrupted.is_file())
+        interrupted.unlink()
+
+        rebuilt = self.root / "current-rebuild"
+        rebuilt.mkdir(mode=0o700)
+        rebuild(rebuilt, old_card, old_copy, refusal="sheet-only rebuild is refused after genesis")
+        rebuild(rebuilt, next_card, self.registry, chain=actual_chain)
+        open_command = ["state-open", "--sealed", sealed, "--state-dir", rebuilt, "--session", "0", "--pin-dir",
+                        self.pin_dir, "--kms-dkek-registry", self.registry, *tools]
+        self.offline_command(open_command, refusal="post-genesis KMS recovery needs --chain")
+        self.offline_command([*open_command, "--chain", old_chain], refusal="independently current tip")
+        self.offline_command([*open_command, "--chain", actual_chain])
 
 
 if __name__ == "__main__":

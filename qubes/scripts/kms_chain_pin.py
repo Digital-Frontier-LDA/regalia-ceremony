@@ -1,0 +1,280 @@
+"""Durable publication of the chain pin used by KMS DKEK custody."""
+
+import datetime
+import hashlib
+import json
+import os
+import re
+import stat
+import subprocess
+import tempfile
+from pathlib import Path
+
+MAX_CHAIN = 64 * 1024 * 1024
+HEX = re.compile(r"[0-9a-f]{64}")
+HEAD = "current.json"
+CHAIN = "chain.json"
+CARD = "card-record.json"
+REGISTRY = "registry"
+PROPOSAL = "manifest-proposal.json"
+ENVELOPE = "manifest-signed.json"
+
+
+def manifest_digest(manifest):
+    return hashlib.sha256(json.dumps(manifest, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()).hexdigest()
+
+
+def read_bytes(path, limit=MAX_CHAIN):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as file:
+        if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+            raise ValueError("publication input must be a regular file")
+        data = file.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("oversized publication input")
+    return data
+
+
+class PinStore:
+    """The trusted kit keeps this directory separately from custody copies and the live log."""
+
+    def __init__(self, offline, directory, root, tool_root=None, tool_digest=None):
+        self.offline = offline
+        self.require = offline.require
+        self.directory = Path(directory)
+        self.root = root
+        self.tool_root = tool_root
+        self.tool_digest = tool_digest
+
+    manifest_digest = staticmethod(manifest_digest)
+
+    def require_persistent(self):
+        kind = self.offline.fs_type(self.directory)
+        self.require(os.environ.get("CEREMONY_SIMULATE") == "1"
+                     or (kind and kind not in ("tmpfs", "ramfs", "devtmpfs")),
+                     "the post-genesis publication directory needs persistent kit storage")
+
+    def store(self, path, value, *, replace=False):
+        data = self.offline.canonical(value) + b"\n"
+        if not replace and os.path.lexists(path):
+            self.require(read_bytes(path) == data, "publication artifact already exists with different content")
+            return
+        descriptor, scratch = tempfile.mkstemp(dir=path.parent, prefix=".publish-")
+        try:
+            with os.fdopen(descriptor, "wb") as file:
+                file.write(data)
+                file.flush()
+                os.fsync(file.fileno())
+            if replace:
+                os.replace(scratch, path)
+            else:
+                os.link(scratch, path)
+        finally:
+            Path(scratch).unlink(missing_ok=True)
+        self.offline._fsync_dir(path.parent)
+        self.require(read_bytes(path) == data, "publication artifact failed readback")
+
+    def head(self):
+        document = json.loads(read_bytes(self.directory / HEAD, 4096))
+        self.offline._exact(document, ("root", "epoch", "digest", "bundle", "pending", "target"), "current chain evidence")
+        self.require(document["root"] == self.root and type(document["epoch"]) is int and document["epoch"] >= 0,
+                     "trusted publication directory belongs to another root or has an invalid epoch")
+        if document["epoch"] == 0:
+            self.require(all(document[key] == "" for key in ("digest", "bundle", "pending", "target")), "invalid pre-genesis chain evidence")
+        else:
+            self.require_persistent()
+            self.require(isinstance(document["digest"], str) and HEX.fullmatch(document["digest"]), "invalid current tip digest")
+            self.require(re.fullmatch(r"(?:adopt|advance)-[1-9][0-9]*-[0-9a-f]{64}", str(document["bundle"])),
+                         "invalid current chain bundle")
+            self.require(document["pending"] in ("", self.pending_name(document)), "invalid pending pin advance")
+            self.require(isinstance(document["target"], str) and
+                         (HEX.fullmatch(document["target"]) if document["pending"] else document["target"] == ""),
+                         "invalid pending registry fingerprint")
+        return document
+
+    def init(self):
+        self.require(not list(self.directory.iterdir()), "initialize only an empty trusted publication directory")
+        self.store(self.directory / HEAD, {"root": self.root, "epoch": 0, "digest": "", "bundle": "", "pending": "", "target": ""})
+
+    def verify_chain(self, path):
+        return self.verify_chain_bytes(read_bytes(path))
+
+    def verify_chain_bytes(self, raw):
+        self.require(self.tool_root and self.tool_digest, "provide the pinned verifier's --tool-root and --tool-digest")
+        self.require(self.offline.tree_digest(self.tool_root) == self.tool_digest, "KMS verifier tree does not match --tool-digest")
+        # The verifier and parser judge the same bytes, regardless of changes to the caller's path.
+        with tempfile.TemporaryDirectory(dir="/dev/shm", prefix="kms-chain-") as temporary:
+            snapshot = Path(temporary) / CHAIN
+            snapshot.write_bytes(raw)
+            result = subprocess.run([self.offline.PYTHON, "-Es", "-m", "deploy.baremetal.manifest", "verify",
+                                     "--root-key", self.root, "--chain", str(snapshot)], cwd=self.tool_root,
+                                    env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}, stdin=subprocess.DEVNULL,
+                                    capture_output=True, text=True, timeout=90, check=False)
+        self.require(result.returncode == 0, "the pinned KMS verifier refused the membership chain")
+        self.require(self.offline.tree_digest(self.tool_root) == self.tool_digest, "KMS verifier tree changed while verifying")
+        chain = json.loads(raw)
+        tip = chain[-1]["manifest"]
+        pin = tip.get("card_record")
+        self.require(pin is not None, "the verified chain has no card-record pin")
+        lines = result.stdout.splitlines()
+        self.require(lines == [f"chain verified: {len(chain)} envelopes, epoch {tip['epoch']}, digest {manifest_digest(tip)}",
+                               f"CARD-RECORD-PIN {pin['sequence']} {pin['digest']}"],
+                     "membership chain does not match the verifier's tip and card-record pin")
+        return chain, tip
+
+    def card(self, document, pin):
+        record = self.offline.verify_card_record(document, self.root)
+        self.require(self.offline.card_record_digest(record) == pin["digest"] and record["sequence"] == pin["sequence"],
+                     "card envelope is not the verified chain's pinned record")
+        return record
+
+    def check_registry(self, files, record, *, allow_empty=False):
+        fingerprint = self.offline.card_registry_fingerprint(record)
+        self.require((allow_empty and fingerprint is None and not files)
+                     or fingerprint == self.offline.kms_registry_digest(files),
+                     "registry does not match the verified pinned card fingerprint")
+
+    def current(self, head, *, chain_path=None, allow_pending=False):
+        self.require(not head["pending"] or allow_pending, "a pin advance is pending; verify or complete the staged successor")
+        self.require(head["epoch"], "the trusted publication directory has no verified post-genesis tip")
+        bundle = self.directory / head["bundle"]
+        self.offline._state_dir_info(bundle)
+        chain, tip = self.verify_chain(chain_path or bundle / CHAIN)
+        self.require((tip["epoch"], manifest_digest(tip)) == (head["epoch"], head["digest"]),
+                     "membership chain does not match the independently current tip")
+        document = json.loads(read_bytes(bundle / CARD, 1 << 20))
+        record = self.card(document, tip["card_record"])
+        self.offline._state_dir_info(bundle / REGISTRY)
+        self.check_registry(self.offline.kms_registry_files(bundle / REGISTRY), record, allow_empty=True)
+        return chain, tip, record
+
+    def snapshot_registry(self, bundle, files):
+        registry = bundle / REGISTRY
+        registry.mkdir(mode=0o700, exist_ok=True)
+        self.offline._state_dir_info(registry)
+        for name, record in files.items():
+            self.require(Path(name).name == name and name.endswith(".json"), "invalid registry filename")
+            self.store(registry / name, record)
+        self.require(self.offline.kms_registry_files(registry) == files, "registry snapshot failed readback")
+        self.offline._fsync_dir(bundle)
+
+    def adopt(self, chain_path, card_path, registry, expected_tip):
+        self.require_persistent()
+        head = self.head()
+        self.require(not head["pending"], "finish the staged pin advance before adopting another chain")
+        chain, tip = self.verify_chain(chain_path)
+        digest = manifest_digest(tip)
+        self.require(expected_tip == f"{tip['epoch']}:{digest}", "membership chain does not match the independently supplied current tip")
+        self.require(tip["epoch"] >= head["epoch"], "cannot move the trusted chain tip backward")
+        if head["epoch"]:
+            base, old_tip, _ = self.current(head)
+            self.require(chain[:len(base)] == base, "membership chain does not extend the trusted current tip")
+            self.require(old_tip["card_record"] == tip["card_record"], "advance the registry pin through staged publication")
+        document = json.loads(read_bytes(card_path, 1 << 20))
+        record = self.card(document, tip["card_record"])
+        files = self.offline.kms_registry_files(registry)
+        self.check_registry(files, record, allow_empty=True)
+        bundle = self.directory / f"adopt-{tip['epoch']}-{digest}"
+        bundle.mkdir(mode=0o700, exist_ok=True)
+        self.offline._state_dir_info(bundle)
+        self.store(bundle / CHAIN, chain)
+        self.store(bundle / CARD, document)
+        self.snapshot_registry(bundle, files)
+        successor = dict(head, epoch=tip["epoch"], digest=digest, bundle=bundle.name)
+        self.current(successor)
+        self.store(self.directory / HEAD, successor, replace=True)
+        return tip
+
+    @staticmethod
+    def pending_name(head):
+        return f"advance-{head['epoch'] + 1}-{head['digest']}"
+
+    def begin(self, head, fingerprint):
+        """Record intent before a post-genesis change can affect custody or a card."""
+        if head["epoch"] and not head["pending"]:
+            pending = self.directory / self.pending_name(head)
+            pending.mkdir(mode=0o700, exist_ok=True)
+            self.offline._state_dir_info(pending)
+            self.require(not list(pending.iterdir()), "unexpected artifacts before a new pin advance")
+            self.store(self.directory / HEAD, dict(head, pending=pending.name, target=fingerprint), replace=True)
+
+    def authorize_registry_write(self, previous, fingerprint):
+        head = self.head()
+        if head["epoch"]:
+            self.begin(head, previous)
+            head = self.head()
+            self.require(head["target"] == previous, "registry differs from the publication intent")
+            self.store(self.directory / HEAD, dict(head, target=fingerprint), replace=True)
+
+    def pending_bundle(self, head):
+        self.require(head["pending"], "record pending pin-advance intent first")
+        bundle = self.directory / head["pending"]
+        self.offline._state_dir_info(bundle)
+        return bundle
+
+    def successor_card(self, documents, old):
+        self.require(documents, "supply the signed successor card record")
+        record = old
+        facts = self.offline.CARD_FIELDS + ("release_key",)
+        for document in documents:
+            checked = self.offline.verify_card_record(document, self.root)
+            self.require(checked["sequence"] == record["sequence"] + 1
+                         and checked["supersedes"] == self.offline.card_record_digest(record),
+                         "card successor does not continue the current pin")
+            self.require(all(checked[key] == old[key] for key in facts), "pin advance cannot change card policy facts")
+            record = checked
+        return record
+
+    def prepare(self, head, registry, card_paths):
+        bundle = self.pending_bundle(head)
+        _, tip, old = self.current(head, allow_pending=True)
+        documents = [json.loads(read_bytes(path, 1 << 20)) for path in card_paths]
+        record = self.successor_card(documents, old)
+        files = self.offline.kms_registry_files(registry)
+        self.require(self.offline.kms_registry_digest(files) == head["target"], "registry differs from the publication intent")
+        self.check_registry(files, record)
+        self.snapshot_registry(bundle, files)
+        self.store(bundle / "card-history.json", documents)
+        self.store(bundle / CARD, documents[-1])
+        path = bundle / PROPOSAL
+        issued_at = (json.loads(read_bytes(path))["issued_at"] if path.exists()
+                     else datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        self.store(path, self.candidate(tip, record, issued_at))
+        return path
+
+    def candidate(self, tip, record, issued_at):
+        return dict(tip, epoch=tip["epoch"] + 1, prev_digest=manifest_digest(tip), issued_at=issued_at,
+                    card_record={"sequence": record["sequence"], "digest": self.offline.card_record_digest(record)})
+
+    def staged(self, head):
+        bundle = self.pending_bundle(head)
+        base, tip, old = self.current(head, allow_pending=True)
+        documents = json.loads(read_bytes(bundle / "card-history.json"))
+        record = self.successor_card(documents, old)
+        self.require(json.loads(read_bytes(bundle / CARD, 1 << 20)) == documents[-1], "staged card envelope failed readback")
+        self.offline._state_dir_info(bundle / REGISTRY)
+        self.check_registry(self.offline.kms_registry_files(bundle / REGISTRY), record)
+        self.require(self.offline.card_registry_fingerprint(record) == head["target"], "staged card differs from the publication intent")
+        candidate = json.loads(read_bytes(bundle / PROPOSAL, 1 << 20))
+        self.require(candidate == self.candidate(tip, record, candidate["issued_at"]),
+                     "staged proposal changes more than the card pin")
+        return bundle, base, tip, candidate
+
+    def publish(self, head, *, check_only=False):
+        bundle, base, _, candidate = self.staged(head)
+        signed = json.loads(read_bytes(bundle / ENVELOPE, 1 << 20))
+        path = bundle / CHAIN
+        appended = [*base, signed]
+        chain, tip = (self.verify_chain(path) if path.exists()
+                      else self.verify_chain_bytes(self.offline.canonical(appended)))
+        self.require(chain == appended and tip == candidate,
+                     "signed successor does not extend the current tip with the exact staged proposal")
+        successor = dict(head, epoch=tip["epoch"], digest=manifest_digest(tip), bundle=bundle.name, pending="", target="")
+        if not check_only:
+            # The signed artifacts are already durable. Only this atomic pointer change makes the pin current.
+            if not path.exists():
+                self.store(path, chain)
+                self.require(self.verify_chain(path)[0] == chain, "recovered chain failed readback")
+            self.offline._fsync_dir(bundle)
+            self.store(self.directory / HEAD, successor, replace=True)
+        return successor

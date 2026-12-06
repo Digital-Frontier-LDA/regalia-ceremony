@@ -244,7 +244,8 @@ class WhichBound(unittest.TestCase):
         rebuild = lambda *a, **k: (calls.append(("rebuild", a[5] if len(a) > 5 else k.get("pin"))) or ({"sequence": 2}, "O/x", "sheet"))
         with unittest.mock.patch.object(ok, "card_record_rebuild", rebuild), \
              unittest.mock.patch.object(ok, "chain_pin", lambda *a, **k: (calls.append(("pin",)) or (1, "ab" * 32))), \
-             unittest.mock.patch.object(ok, "root_entry_of", lambda doc: "R"), \
+             unittest.mock.patch.object(ok, "sealed_root", lambda path: "R"), \
+             unittest.mock.patch.object(ok, "verify_card_record", lambda *a: {"tool": "test"}), \
              unittest.mock.patch("builtins.open", unittest.mock.mock_open(read_data="{}")), \
              unittest.mock.patch("sys.stderr", err), unittest.mock.patch("sys.stdout", io.StringIO()):
             rc = ok.main(self.BASE + extra)

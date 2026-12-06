@@ -280,13 +280,17 @@ def commit_record(args, destination, record, *, source=None, replace=False):
     expected = offline.kms_registry_digest(updated_files(files, change))
     # Stage the exact write on the primary before the trusted journal authorizes it.
     write_json(args.registry / REGISTRY_UPDATE, change, replace=True)
+    if getattr(args, "pin_store", None):
+        args.pin_store.authorize_registry_write(previous, expected)
     offline.note_kms_registry_update(args.state_dir, previous, expected)
     publish_registry_write(args.registry, change)
 
 
-def require_current_registry(args):
+def require_current_registry(args, expected=""):
     update, signed = offline.read_kms_registry_state(args.state_dir)
     require(update, "enroll the primary KMS DKEK registry with the direct card signer first")
+    require(not expected or update["fingerprint"] == expected,
+            "live registry journal does not match the independent publication intent")
     files = offline.kms_registry_files(args.registry)
     digest = offline.kms_registry_digest(files)
     if digest == update["fingerprint"]:
@@ -496,6 +500,8 @@ def backup(args, record):
             if path.exists() or path.is_symlink():
                 require(read_json(path, private=True) == doc, "custody destination already contains a different share")
         verify_handwritten_forms(record, shares)
+        if getattr(args, "pin_store", None):
+            args.pin_store.begin(args.pin_store.head(), registry_digest(args.registry))
         for path, doc in zip(destinations, documents):
             if not path.exists():
                 write_share(path, doc)
@@ -582,12 +588,22 @@ def registry_digest(registry):
     return offline.kms_registry_digest(offline.kms_registry_files(registry))
 
 
-def verify_registry(args, digest):
+def verify_registry(args, files):
     require(hex_string(args.root_key, 64), "the independently pinned Ed25519 root must be 64 lowercase hex")
+    head = args.pin_store.head()
+    if head["epoch"]:
+        _, tip, _ = args.pin_store.current(head, chain_path=args.chain)
+        record = args.pin_store.card(read_json(args.card_record), tip["card_record"])
+        args.pin_store.check_registry(files, record)
+        print(f"Registry fingerprint verified against the current chain's card record {record['sequence']}.")
+        return
+    require(not args.chain and args.state_dir, "pre-genesis verification needs the live --state-dir")
     lines = offline.read_signing_state(args.state_dir, args.root_key)
+    require(not offline.after_genesis(lines), "adopt the independently current chain before verifying a post-genesis registry")
     record = offline.card_record_current(read_json(args.card_record), args.root_key, lines)
     update, signed = offline.latest_kms_registry_update(lines, args.root_key)
     require(not update or signed, "registry update is awaiting a new signed card record")
+    digest = offline.kms_registry_digest(files)
     require(offline.card_registry_fingerprint(record) == digest and (not update or update["fingerprint"] == digest),
             "registry fingerprint differs from the current signed card ceremony record")
     print(f"Registry fingerprint verified against signed card record {record['sequence']}.")
@@ -600,10 +616,15 @@ def main(argv=None):
     for step in ("mint", "backup", "restore", "reconcile", "fingerprint", "verify-registry"):
         command = steps.add_parser(step)
         command.add_argument("--registry", required=True, type=Path, help="trusted fleet record directory")
+        if step != "fingerprint":
+            command.add_argument("--pin-dir", required=True, type=Path, help="independent trusted KMS publication directory")
+            command.add_argument("--tool-root", help="image's pinned regalia-kms verifier tree after genesis")
+            command.add_argument("--tool-digest", help="verifier tree digest from the ceremony kit")
         if step in ("fingerprint", "verify-registry"):
             if step == "verify-registry":
                 command.add_argument("--card-record", required=True, type=Path)
-                command.add_argument("--state-dir", required=True, type=Path, help="current trusted signing state")
+                command.add_argument("--state-dir", type=Path, help="current trusted signing state before genesis")
+                command.add_argument("--chain", type=Path, help="signed membership chain to compare with the current tip")
                 command.add_argument("--root-key", required=True, help="independently pinned Ed25519 root, 64 lowercase hex")
             continue
         command.add_argument("--device", required=True, help="independently recorded opaque device ID (32 lowercase hex)")
@@ -644,11 +665,30 @@ def main(argv=None):
         if args.step == "restore":
             require(re.fullmatch(r"[A-Za-z0-9]{1,64}", args.retired_serial), "invalid retired token serial")
         with ExitStack() as stack:
+            if args.step != "fingerprint":
+                root = args.root_key if args.step == "verify-registry" else offline.kms_signing_root(args.state_dir)
+                args.pin_store = stack.enter_context(offline.locked_kms_pin_store(
+                    args.pin_dir, root, args.tool_root, args.tool_digest, separate_from=(args.registry, args.state_dir)))
             if args.step in ("fingerprint", "verify-registry"):
                 args.registry = stack.enter_context(offline.locked_kms_directory(args.registry, "trusted registry"))
             else:
                 args.registry, args.state_dir = stack.enter_context(offline.locked_kms_context(args.registry, args.state_dir))
-                require_current_registry(args)
+                head = args.pin_store.head()
+                lines = offline.kms_live_state(args.state_dir, root)
+                if head["epoch"]:
+                    _, _, pinned = args.pin_store.current(head, allow_pending=True)
+                    if head["pending"]:
+                        pending = args.pin_store.pending_bundle(head)
+                        require(not (pending / "manifest-proposal.json").exists() and not any(pending.glob("card-envelope-*.json")),
+                                "the registry successor is staged; finish publication before another custody operation")
+                    else:
+                        args.pin_store.check_registry(offline.kms_registry_files(args.registry), pinned)
+                        require(offline.effective_card_pin(lines, root, offline.card_pin_tuple(pinned)),
+                                "live signing state does not match the current pinned card record")
+                else:
+                    require(not offline.after_genesis(lines),
+                            "adopt the independently current chain before using a post-genesis registry")
+                require_current_registry(args, expected=head["target"])
             records, pending, seen = registry_records(args.registry)
             if args.preflight:
                 gate = HERE / "go-nogo.sh"
@@ -662,7 +702,7 @@ def main(argv=None):
             if args.step == "fingerprint":
                 print(registry_digest(args.registry))
             elif args.step == "verify-registry":
-                verify_registry(args, registry_digest(args.registry))
+                verify_registry(args, offline.kms_registry_files(args.registry))
             elif args.step == "mint":
                 mint(args, records, pending, seen)
             elif args.step == "reconcile":
