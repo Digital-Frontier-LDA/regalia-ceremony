@@ -1033,7 +1033,7 @@ if [ "$*" = "-4 route show default" ]; then printf 'default dev test0\\n'; fi
                 finally:
                     os._exit(127)
             os.close(read_fd)
-            os.write(write_fd, shares.encode())
+            os.write(write_fd, (shares or "").encode())
             os.close(write_fd)
             deadline = time.monotonic() + 90
             transcript = bytearray()
@@ -1052,9 +1052,13 @@ if [ "$*" = "-4 route show default" ]; then printf 'default dev test0\\n'; fi
                         break
                     transcript.extend(chunk)
                     if not prompted and confirmation[0] in transcript:
-                        match = re.search(confirmation[1], transcript, re.DOTALL)
-                        self.assertIsNotNone(match, "signer did not display the confirmation evidence")
-                        os.write(terminal, match[1] + b" " + match[2][:8] + b"\n")
+                        if callable(confirmation[1]):
+                            reply = confirmation[1](transcript)
+                        else:
+                            match = re.search(confirmation[1], transcript, re.DOTALL)
+                            self.assertIsNotNone(match, "signer did not display the confirmation evidence")
+                            reply = match[1] + b" " + match[2][:8]
+                        os.write(terminal, reply + b"\n")
                         prompted = True
                 else:
                     self.fail("signer did not finish")
@@ -1233,10 +1237,18 @@ if [ "$*" = "-4 route show default" ]; then printf 'default dev test0\\n'; fi
                       refusal="live registry journal does not match the independent publication intent")
             self.assertEqual(self.snapshot(), before)
             self.assertFalse(self.contacts.exists())
-        output = self.offline_command(["card-record", "--sealed", sealed, "--pin-dir", self.pin_dir, "--out", out,
-                                       "--cards", cards, "--release-import", imports[0], "--release-import", imports[1],
-                                       "--state-dir", self.state, "--kms-dkek-registry", self.registry, *tools], shares=shares,
-                                      confirmation=(b"Type the sequence", rb"CARD RECORD (\d+).*?\bdigest ([0-9a-f]{64})"))
+        def sign_card():
+            return self.offline_command(["card-record", "--sealed", sealed, "--pin-dir", self.pin_dir, "--out", out,
+                                         "--cards", cards, "--release-import", imports[0], "--release-import", imports[1],
+                                         "--state-dir", self.state, "--kms-dkek-registry", self.registry, *tools], shares=shares,
+                                        confirmation=(b"Type the sequence", rb"CARD RECORD (\d+).*?\bdigest ([0-9a-f]{64})"))
+
+        def sign_membership():
+            return self.offline_command([*pin, "sign", "--state-dir", self.state, "--out", out, "--who", "TEST"],
+                                        shares=shares, confirmation=(b"type the new epoch",
+                                                                      rb"epoch \d+ -> (\d+), manifest digest ([0-9a-f]{64})"))
+
+        output = sign_card()
         self.assertIn(f"CARD RECORD {next_sequence} SIGNED", output)
         next_card = published
         pending_refusals()
@@ -1261,8 +1273,7 @@ if [ "$*" = "-4 route show default" ]; then printf 'default dev test0\\n'; fi
                              refusal="staged proposal changes more than the card pin")
         self.assertFalse((stage / "manifest-signed.json").exists())
         proposal.write_bytes(original)
-        self.offline_command([*pin, "sign", "--state-dir", self.state, "--out", out, "--who", "TEST"],
-                             shares=shares, confirmation=(b"type the new epoch", rb"epoch \d+ -> (\d+), manifest digest ([0-9a-f]{64})"))
+        sign_membership()
         actual_chain = stage / "chain.json"
         candidate = json.loads(actual_chain.read_bytes())[-1]["manifest"]
         compare = {"epoch", "prev_digest", "issued_at", "card_record"}
@@ -1290,14 +1301,11 @@ if [ "$*" = "-4 route show default" ]; then printf 'default dev test0\\n'; fi
             self.assertEqual(actual_chain.read_bytes(), torn)
             self.offline_command([*pin, "publish"])
             self.assertEqual(json.loads(actual_chain.read_bytes()), json.loads(complete))
-            verify(self.registry, next_card, actual_chain)
+            verify(self.registry, next_card, actual_chain, refusal="node admission readback is required")
             verify(old_copy, old_card, old_chain, refusal="independently current tip")
             verify(old_copy, next_card, actual_chain, refusal="verified pinned card fingerprint")
             verify(self.registry, old_card, actual_chain, refusal="not the verified chain's pinned record")
-            new_copy = self.root / "first-replaced-custody-copy"
-            shutil.copytree(stage / "registry", new_copy)
-            verify(new_copy, next_card, actual_chain)
-            verify(old_copy, next_card, actual_chain, refusal="verified pinned card fingerprint")
+            self.assertEqual(self.kms.registry_digest(old_copy), before_digest)
             legacy = dict(old_record, sequence=1, supersedes="", tool=ok.TOOL)
             legacy_card = self.root / "pre-enrollment-card.json"
             self.kms.write_json(legacy_card, {"record": legacy,
@@ -1334,6 +1342,53 @@ if [ "$*" = "-4 route show default" ]; then printf 'default dev test0\\n'; fi
         self.offline_command(open_command, refusal="post-genesis KMS recovery needs --chain")
         self.offline_command([*open_command, "--chain", old_chain], refusal="independently current tip")
         self.offline_command([*open_command, "--chain", actual_chain])
+
+        # A failed or stalled admission leaves custody on the previous copies.
+        # An authorized correction appends a new epoch to the committed chain.
+        head_path = self.pin_dir / "current.json"
+        head2 = json.loads(head_path.read_bytes())
+        node = candidate["nodes"][0]["node_id"]
+
+        def confirm_admission(epoch, digest, *, node_id=node, verdict="ADMITTED", refusal=None):
+            typed = f"{verdict} {node_id} {epoch} {digest}".encode("ascii")
+            return self.offline_command([*pin, "confirm-admission"], refusal=refusal,
+                                        confirmation=(b"Type ADMITTED", lambda _: typed))
+
+        confirm_admission(head2["epoch"], head2["digest"], verdict="REFUSED", refusal="readback must report ADMITTED")
+        confirm_admission(1, first_digest, refusal="does not match the current epoch and digest")
+        confirm_admission(head2["epoch"], "0" * 64, refusal="does not match the current epoch and digest")
+        confirm_admission(head2["epoch"], head2["digest"], node_id="unknown-test-node", refusal="not a serving node")
+        self.offline_command([*pin, *chain_command, f"1:{first_digest}"], refusal="cannot move the trusted chain tip backward")
+        self.assertEqual(json.loads(head_path.read_bytes()), head2)
+        verify(self.registry, next_card, actual_chain, refusal="node admission readback is required")
+        self.assertEqual(self.kms.registry_digest(old_copy), before_digest)
+
+        started = time.monotonic()
+        self.offline_command([*pin, "intent"])
+        sign_card()
+        correction_card = Path(out) / f"card-record-{next_sequence + 1}.record.json"
+        self.offline_command([*pin, "prepare", "--registry", self.registry, "--successor", correction_card])
+        sign_membership()
+        self.offline_command([*pin, "verify-pending"])
+        self.offline_command([*pin, "publish"])
+        head3 = json.loads(head_path.read_bytes())
+        self.assertEqual(head3["epoch"], head2["epoch"] + 1)
+        correction = self.pin_dir / head3["bundle"]
+        correction_chain = correction / "chain.json"
+        chain2 = json.loads(actual_chain.read_bytes())
+        chain3 = json.loads(correction_chain.read_bytes())
+        self.assertEqual(chain3[:-1], chain2)
+        self.assertEqual(chain3[-1]["manifest"]["prev_digest"], head2["digest"])
+        verify(self.registry, correction_card, correction_chain, refusal="node admission readback is required")
+        confirm_admission(head2["epoch"], head2["digest"], refusal="does not match the current epoch and digest")
+        confirm_admission(head3["epoch"], head3["digest"])
+        verify(self.registry, correction_card, correction_chain)
+        new_copy = self.root / "first-replaced-custody-copy"
+        shutil.copytree(correction / "registry", new_copy)
+        verify(new_copy, correction_card, correction_chain)
+        print(f"KMS post-genesis finalization rehearsal: {time.monotonic() - started:.3f}s (synthetic admission readback)",
+              flush=True)
+        verify(old_copy, correction_card, correction_chain, refusal="verified pinned card fingerprint")
 
 
 if __name__ == "__main__":
