@@ -21,6 +21,7 @@
 # --need takes a comma list of: yubikey hsm sle4442 printer drives supplies.
 # --env-only runs step 1 and ends in PREFLIGHT OK / PREFLIGHT FAILED; ceremony.sh runs it before
 # any secret is in RAM. (This used to be a separate preflight.sh; one script, one verdict.)
+# --env-only --no-card-discovery omits the reader and token listings for the KMS DKEK workflow.
 set -uo pipefail
 # ASCII RANGES. A check here that says [0-9] means ten digits, and [a-z] twenty-six letters. In a
 # UTF-8 locale bash matches a bracket range by the locale's collation instead: [0-9] also takes
@@ -47,6 +48,7 @@ HERE="$(cd "${_self%/*}" && pwd)"; unset _self
 
 NEED=""
 ENV_ONLY=0
+CARD_DISCOVERY=1
 while [ $# -gt 0 ]; do
   case "$1" in
     # A bare --need must not clear what an earlier --need asked for: that would skip a required
@@ -55,10 +57,15 @@ while [ $# -gt 0 ]; do
                     else echo "Error: --need needs a device list (known: yubikey hsm sle4442 printer drives supplies)" >&2; exit 2; fi;;
     --need=*) NEED="${1#--need=}"; shift;;
     --env-only) ENV_ONLY=1; shift;;
+    --no-card-discovery) CARD_DISCOVERY=0; shift;;
     -h|--help) sed -n '2,21p' "$0"; exit 0;;
     *) echo "unknown arg: $1" >&2; exit 2;;
   esac
 done
+if [ "$CARD_DISCOVERY" = 0 ] && [ "$ENV_ONLY" != 1 ]; then
+  echo "Error: --no-card-discovery requires --env-only." >&2
+  exit 2
+fi
 # Validate --need tokens. An UNRECOGNISED token (typo like 'sle442') would otherwise make
 # `needs <device>` silently false -> that device's check is skipped -> a false GO. For a
 # set-once ceremony that is unacceptable: reject unknown tokens hard, before any probe.
@@ -210,34 +217,36 @@ fi
 if command -v growisofs >/dev/null 2>&1 || command -v xorriso >/dev/null 2>&1; then ok "optical burner (growisofs/xorriso)"
 else bad "no growisofs/xorriso — cannot burn the archive disc; add it to the template build."; fi
 
-hdr "Smartcard reader / tokens"
-if command -v opensc-tool >/dev/null 2>&1; then
-  # Count the numbered reader rows. With nothing attached opensc-tool prints "No smart card
-  # readers found." — the old test grepped for "reader", matched that sentence and reported a
-  # reader present (owner's first disposable, 2026-09-25).
-  readers="$(timeout 5 opensc-tool -l 2>/dev/null | grep -E '^[0-9]+[[:space:]]' || true)"
-  if [ -n "$readers" ]; then
-    ok "$(grep -c . <<< "$readers") PC/SC reader(s) visible (opensc-tool -l)."
+if [ "$CARD_DISCOVERY" = 1 ]; then
+  hdr "Smartcard reader / tokens"
+  if command -v opensc-tool >/dev/null 2>&1; then
+    # Count the numbered reader rows. With nothing attached opensc-tool prints "No smart card
+    # readers found." — the old test grepped for "reader", matched that sentence and reported a
+    # reader present (owner's first disposable, 2026-09-25).
+    readers="$(timeout 5 opensc-tool -l 2>/dev/null | grep -E '^[0-9]+[[:space:]]' || true)"
+    if [ -n "$readers" ]; then
+      ok "$(grep -c . <<< "$readers") PC/SC reader(s) visible (opensc-tool -l)."
+    else
+      warn "no smart-card reader or token seen — attach it with 'qvm-usb attach' from dom0."
+    fi
+    # The HSM itself, named: Nitrokey HSM 2 and Pico HSM both present as SmartCard-HSM readers.
+    # Only rows whose Card column is "Yes": a reader with no token answering is not an HSM.
+    hsms="$(grep -iE 'nitrokey hsm|smartcard-hsm|pico' <<< "$readers" | grep -E '^[0-9]+[[:space:]]+Yes[[:space:]]' \
+            | sed -E 's/^[0-9]+[[:space:]]+Yes[[:space:]]+//; s/[[:space:]]+/ /g' || true)"
+    if [ -n "$hsms" ]; then
+      ok "HSM token(s) present: $(tr '\n' ';' <<< "$hsms" | sed 's/;$//')"
+    elif grep -qiE 'nitrokey hsm|smartcard-hsm|pico' <<< "$readers"; then
+      warn "an HSM reader is attached but no token answers in it — re-seat it (detach/attach with qvm-usb)."
+    else
+      warn "no Nitrokey HSM or Pico HSM seen — attach it with 'qvm-usb attach' if this ceremony uses one."
+    fi
   else
-    warn "no smart-card reader or token seen — attach it with 'qvm-usb attach' from dom0."
+    warn "opensc-tool not found — install opensc (reader check skipped)."
   fi
-  # The HSM itself, named: Nitrokey HSM 2 and Pico HSM both present as SmartCard-HSM readers.
-  # Only rows whose Card column is "Yes": a reader with no token answering is not an HSM.
-  hsms="$(grep -iE 'nitrokey hsm|smartcard-hsm|pico' <<< "$readers" | grep -E '^[0-9]+[[:space:]]+Yes[[:space:]]' \
-          | sed -E 's/^[0-9]+[[:space:]]+Yes[[:space:]]+//; s/[[:space:]]+/ /g' || true)"
-  if [ -n "$hsms" ]; then
-    ok "HSM token(s) present: $(tr '\n' ';' <<< "$hsms" | sed 's/;$//')"
-  elif grep -qiE 'nitrokey hsm|smartcard-hsm|pico' <<< "$readers"; then
-    warn "an HSM reader is attached but no token answers in it — re-seat it (detach/attach with qvm-usb)."
-  else
-    warn "no Nitrokey HSM or Pico HSM seen — attach it with 'qvm-usb attach' if this ceremony uses one."
+  if command -v ykman >/dev/null 2>&1; then
+    if [ -n "$(timeout 5 ykman list 2>/dev/null)" ]; then ok "a YubiKey is present (ykman list)."
+    else warn "no YubiKey seen — attach it if this ceremony needs one."; fi
   fi
-else
-  warn "opensc-tool not found — install opensc (reader check skipped)."
-fi
-if command -v ykman >/dev/null 2>&1; then
-  if [ -n "$(timeout 5 ykman list 2>/dev/null)" ]; then ok "a YubiKey is present (ykman list)."
-  else warn "no YubiKey seen — attach it if this ceremony needs one."; fi
 fi
 
 hdr "Printer (paper backup)"

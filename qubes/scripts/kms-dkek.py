@@ -595,6 +595,7 @@ def verify_registry(args, digest):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--preflight", action="store_true", help="run the production environment gate after registry validation")
     steps = parser.add_subparsers(dest="step", required=True)
     for step in ("mint", "backup", "restore", "reconcile", "fingerprint", "verify-registry"):
         command = steps.add_parser(step)
@@ -634,9 +635,6 @@ def main(argv=None):
         if args.step in ("mint", "backup"):
             require(args.work.is_dir() and not args.work.stat().st_mode & 0o077,
                     "work directory must exist and be private (mode 0700)")
-            offline.check_place(str(args.work))
-        elif args.step in ("restore", "reconcile"):
-            offline.check_place("/dev/shm")
         if args.step in ("mint", "restore", "reconcile"):
             require((args.reader is None or args.reader >= 0) and re.fullmatch(r"[A-Za-z0-9]{1,64}", args.serial),
                     "invalid reader or target serial")
@@ -652,6 +650,15 @@ def main(argv=None):
                 args.registry, args.state_dir = stack.enter_context(offline.locked_kms_context(args.registry, args.state_dir))
                 require_current_registry(args)
             records, pending, seen = registry_records(args.registry)
+            if args.preflight:
+                gate = HERE / "go-nogo.sh"
+                require(os.access(gate, os.X_OK), "go-nogo.sh is unavailable; cannot run the environment gate")
+                result = subprocess.run([gate, "--env-only", "--no-card-discovery"], check=False)
+                require(result.returncode == 0, "preflight failed; fix the environment before continuing")
+            if args.step in ("mint", "backup"):
+                offline.check_place(str(args.work))
+            elif args.step in ("restore", "reconcile"):
+                offline.check_place("/dev/shm")
             if args.step == "fingerprint":
                 print(registry_digest(args.registry))
             elif args.step == "verify-registry":

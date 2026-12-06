@@ -102,6 +102,14 @@ class KmsDkek(unittest.TestCase):
                         CEREMONY_THRESHOLD="4", CEREMONY_SHARES="6", EMU_SCHSM_OPENSC_PBE="1",
                         EMU_SCHSM_REAL="0", EMU_SCHSM_PWD_LEADING_BYTE="nonzero",
                         TEST_HSM_MODEL=str(MODEL), TEST_CALLS=str(self.calls), PATH=f"{self.bin}:{os.environ['PATH']}")
+        self.production_env = {"CEREMONY_SIMULATE": "", "TEST_CARD_CONTACT": str(self.contacts)}
+        self.script("opensc-tool", """
+if [ -n "${TEST_CARD_CONTACT:-}" ]; then printf 'opensc-tool\\n' >> "$TEST_CARD_CONTACT"; fi
+printf '0  Yes  SmartCard-HSM TEST reader\\n'
+""")
+        self.script("ykman", """
+if [ -n "${TEST_CARD_CONTACT:-}" ]; then printf 'ykman\\n' >> "$TEST_CARD_CONTACT"; fi
+""")
         self.script("pkcs15-tool", """
 if [ -n "${TEST_CARD_CONTACT:-}" ]; then printf 'pkcs15\\n' >> "$TEST_CARD_CONTACT"; fi
 printf "Serial number : %s\\n" "$TEST_TOKEN"
@@ -678,8 +686,8 @@ exec "$TEST_HSM_MODEL" "$@"
         self.reconcile("retire", token="TESTA")
         with patch.object(self, "registry", stale):
             before = self.snapshot()
-            self.mint(resume=True, TEST_CARD_CONTACT=str(self.contacts),
-                      refusal="registry differs from the trusted signing state's latest registry update")
+            self.mint(resume=True, refusal="registry differs from the trusted signing state's latest registry update",
+                      **self.production_env)
             self.assertEqual(self.snapshot(), before)
         self.assertFalse(self.contacts.exists())
 
@@ -692,10 +700,21 @@ exec "$TEST_HSM_MODEL" "$@"
         self.reconcile("retire", token="TESTB")
         with patch.object(self, "registry", stale):
             before = self.snapshot()
-            self.restore(paths[:4], TEST_CARD_CONTACT=str(self.contacts),
-                         refusal="registry differs from the trusted signing state's latest registry update")
+            self.restore(paths[:4], refusal="registry differs from the trusted signing state's latest registry update",
+                         **self.production_env)
             self.assertEqual(self.snapshot(), before)
         self.assertFalse(self.contacts.exists())
+
+    def test_production_preflight_keeps_airgap_check_without_card_discovery(self):
+        self.prepare("TESTA")
+        self.script("ip", """
+if [ "$*" = "-4 route show default" ]; then printf 'default dev test0\\n'; fi
+""")
+        before = self.snapshot()
+        output = self.mint(refusal="a default route exists", **self.production_env)
+        self.assertIn("PREFLIGHT FAILED", output)
+        self.assertFalse(self.contacts.exists())
+        self.assertEqual(self.snapshot(), before)
 
     def test_stale_backup_stops_before_transcription_and_media_writes(self):
         record = self.setup_record()

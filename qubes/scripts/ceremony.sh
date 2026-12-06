@@ -899,7 +899,7 @@ init_hsm() {
 # ---- Per-device KMS DKEKs (owner ruling (e)/D3) ----------------------------------------
 # A separate entry point so a KMS DKEK session never opens the funding or PIN workflow.
 step_kms_dkek() (
-  local step="${1:-}" scheme=()
+  local step="${1:-}" scheme=() preflight=()
   case "$step" in
     ""|-h|--help)
       python3 -Es "$HERE/kms-dkek.py" --help
@@ -914,10 +914,11 @@ step_kms_dkek() (
   esac
   if [ "${2:-}" != --help ] && [ "${2:-}" != -h ] && [ "${CEREMONY_SIMULATE:-}" != 1 ]; then
     unset CEREMONY_ALLOW_NONTMPFS CEREMONY_ALLOW_SWAP
-    require_airgap_and_tools
+    guard_no_stubs
+    preflight=(--preflight)
   fi
   shift
-  python3 -Es "$HERE/kms-dkek.py" "$step" "$@" "${scheme[@]}"
+  python3 -Es "$HERE/kms-dkek.py" "${preflight[@]}" "$step" "$@" "${scheme[@]}"
 )
 
 step_hsm_funding() {
