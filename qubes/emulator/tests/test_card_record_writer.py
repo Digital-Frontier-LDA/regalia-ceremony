@@ -81,7 +81,7 @@ class Writer(unittest.TestCase):
                            "fingerprint": record["release_key"]["fingerprint"], "touch": "fixed", "imported": True, "attested": False}, f)
             self.imports.append(path)
 
-    def sign(self, first=False, confirm=None, imports=None, cards=None):
+    def sign(self, first=False, confirm=None, imports=None, cards=None, registry_fingerprint=None):
         """One run; the operator types `confirm`, or what the screen asked for (the sequence and the digest's first
         8 hex, read back from what was shown)."""
         shown = io.StringIO()
@@ -97,7 +97,8 @@ class Writer(unittest.TestCase):
                 self.asked += 1
                 return typed(prompt)
             record, path, self.recovered = ok.card_record(self.sealed, cards or self.cards, imports or self.imports, self.state, self.out,
-                                                          io.StringIO("\n".join(self.shares[:2]) + "\n"), first=first, ask=counted)
+                                                          io.StringIO("\n".join(self.shares[:2]) + "\n"), first=first, ask=counted,
+                                                          registry_fingerprint=registry_fingerprint)
             return record, path
 
     def current(self, path):
@@ -156,6 +157,29 @@ class Writer(unittest.TestCase):
         self.assertEqual(self.current(second_path)["sequence"], 2)
         with self.assertRaisesRegex(ok.Refused, "not the newest the root signed \\(sequence 1 of 2\\)"):
             self.current(first_path)
+
+    def test_registry_fingerprint_is_in_the_signed_current_record(self):
+        digest = "a" * 64
+        _, path = self.sign(first=True, registry_fingerprint=digest)
+        self.assertEqual(ok.card_registry_fingerprint(self.current(path)), digest)
+        with open(path) as file:
+            tampered = json.load(file)
+        tampered["record"]["tool"] = ok.card_record_tool("b" * 64)
+        with self.assertRaisesRegex(ok.Refused, "signature does not verify"):
+            ok.verify_card_record(tampered, self.root)
+
+    def test_enrolled_card_writer_refuses_to_drop_registry_fingerprint(self):
+        digest = "a" * 64
+        _, path = self.sign(first=True, registry_fingerprint=digest)
+        log = os.path.join(self.state, ok.SIGNING_RECORD)
+        with open(log, "rb") as file:
+            before = file.read()
+        with self.assertRaisesRegex(ok.Refused, "must carry the latest KMS DKEK registry fingerprint"):
+            self.sign()
+        with open(log, "rb") as file:
+            self.assertEqual(file.read(), before)
+        self.assertEqual(os.listdir(self.out), [os.path.basename(path)])
+        self.assertEqual(self.sign(registry_fingerprint=digest)[0]["sequence"], 2)
 
     def test_refusals_change_nothing(self):
         with self.assertRaisesRegex(ok.Refused, "has no regalia-signing-state.json"):

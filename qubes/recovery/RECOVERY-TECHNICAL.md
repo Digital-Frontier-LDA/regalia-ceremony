@@ -165,6 +165,334 @@ SOPS_AGE_KEY_FILE=breakglass.key bin/sops decrypt example-service:infra/ansible/
 Cloud-provider and vendor API credentials are deliberately absent from both. They rotate, and
 an archived copy would be wrong — reissue them from the provider account instead.
 
+## 3D. KMS token DKEK mint, backup and replacement
+
+Each KMS token gets a separate DKEK and a separate 4-of-6 OpenSC Shamir password set. Use the
+same holders, in the same order, and the same approved offline media as the DKEK break-glass
+set. Transcribe each share by hand and verify the handwritten readback. Keep PIN custody
+separate. Use the offline ceremony environment with swap off and keep the DKEK materials off
+the KMS hosts.
+
+**Before initializing either token**, confirm it is a SmartCard-HSM with firmware that reports
+the actual nonzero, eight-byte DKEK key check value (KCV) from the card after import. A firmware
+version that returns all zeros, including the documented Pico HSM 6.6 case, is unsupported for
+this procedure. The shared KCV parser treats zero as missing evidence. The funding recovery
+drill can prove a domain by unwrapping its carrier key. This ceremony step has no equivalent
+proof and will leave an import with an unusable or mismatched KCV unverified. Emulator tests
+cover the OpenSC 0.27.1 protocol and these refusal cases. Production firmware qualification
+is tracked in `regalia-ceremony-8xc`.
+
+Keep the primary fleet registry in a mode-0700 directory in the offline ceremony kit.
+Keep the current trusted card signing state in the kit and use it for every registry change.
+Keep the trusted KMS publication directory on persistent kit storage, separate from the registry, signing state and
+custody copies. Its recorded epoch and digest are the independently retained current
+chain tip. Use this same directory through interruptions or signing-state loss.
+Recovery copies of the whole registry, including reservations and retirements, go with each
+custodian's approved break-glass media. The registry holds the
+encrypted `dkek.pbe` bytes, domain fingerprints, share set parameters, backup receipts and hashed
+token bindings. Keep the individual password shares on their assigned media. Obtain the device
+ID (32 lowercase hex characters) and target serial from the independent private inventory.
+
+Before the first registry operation, enroll the primary using the direct signer below
+with the kit's trusted signing state. If this is the first card record, add
+`--first-card-record` to establish that state. The signed writer provenance carries the
+fingerprint (`--kms-dkek-registry-sha256=`). Once enrolled, use the direct signer with the
+same kit state for subsequent card records.
+
+Before genesis, create the private publication directory and initialize it once.
+At genesis, obtain the current epoch and full manifest digest from the independently
+verified fleet or ceremony master record. Adopt the verified chain against that evidence
+before any further registry operation. Adopt later fleet epochs that preserve the same
+card-record pin the same way. Keep the publication directory current. Never reinitialize
+it as a way to restore an older chain or signing state.
+
+```bash
+python3 -Es ./offline-keys.py kms-pin --pin-dir "$pin_dir" --sealed "$sealed_offline_keys" init --before-genesis
+pin_command=(python3 -Es ./offline-keys.py kms-pin --pin-dir "$pin_dir" --sealed "$sealed_offline_keys"
+  --tool-root "$tool_root" --tool-digest "$tool_digest")
+"${pin_command[@]}" adopt --chain "$current_chain" --card-record "$current_card_record" \
+  --registry "$registry" --expect-tip "$independent_epoch_and_digest"
+```
+
+### First publication pin for an existing post-genesis kit
+
+Use this procedure for a kit that reached genesis before it had a publication directory.
+Take the current epoch and full manifest digest from the independently verified fleet or
+ceremony master record. Obtain the chain and matching signed card envelope separately. On
+the trusted kit volume create a private 0700 directory, separate from the registry and
+signing state, then run:
+
+```bash
+"${pin_command[@]}" init-post-genesis --chain "$current_chain" --card-record "$current_card_record" \
+  --registry "$registry" --expect-tip "$independent_epoch_and_digest"
+```
+
+The command verifies the current tip, pinned envelope and registry before establishing the
+pin. If the final directory sync fails, repeat `init-post-genesis` with the same independently
+obtained tip, chain, envelope and registry. The exact retry re-verifies the first bundle and
+syncs the directory before reporting success. Same-tip `adopt` also syncs the directory, and
+reopen or rebuild requires that sync before updating signing state. Different evidence cannot
+overwrite an existing first pin. If a previously established directory is lost,
+restore the trusted publication directory and verify it against independently retained current
+tip evidence. If that directory or evidence cannot be recovered, stop before reopening or
+rebuilding signing state.
+
+If the chain already pins a card record without a registry fingerprint, use an
+empty primary registry. Use `"${pin_command[@]}" intent` before signing its first successor
+with that empty registry, then prepare, sign and publish the advance. Complete enrollment
+before minting or recovering a KMS device.
+
+### Finalize a registry change
+
+Schedule a maintenance window for every post-commissioning finalization, including restore,
+retirement, reconciliation and any later backup. Commissioning finalizations run before
+production serving and need no window. The planned serving gap is fail-closed. From the
+moment the active chain advances until the node is admitted under the new epoch and digest,
+the KMS refuses key operations and returns HTTP 503 for readiness. It never serves under a stale epoch.
+Staged admission in `regalia-kms-97h` (P2) is the follow-up that can relax this window.
+[KMS epoch admission check](https://github.com/Digital-Frontier-LDA/regalia-kms/blob/78b7dddfdabff60c7849e5c8b4d290b74e98a0cf/internal/admission/admission.go#L529-L550)
+
+Finish each registry change in this order.
+
+1. Update the primary registry using the corresponding command below and
+   `--state-dir "$current_signing_state"`. After genesis, also pass the pinned verifier's
+   `--tool-root` and `--tool-digest`. Before card writes or custody output, the tool checks
+   the registry against the trusted journal and records durable publication intent before
+   committing a change. Use the same primary, publication directory and live signing state
+   for retries. The tool can finish the exact staged write when the publication journal
+   authorizes its predecessor and target, even if the live journal append was interrupted.
+   It stops after replay and asks you to retry before any card or custody operation.
+   Preserve the staged write and the live primary.
+2. Sign the next card record against the updated primary and the same signing state.
+   Use the command below with the current card facts and release-import records.
+   Supply the signing quorum on standard input and confirm the new sequence and digest
+   at the terminal. After genesis, pass the same verifier flags. The signer also retains
+   the signed envelope in the durable pending bundle. If it stops after appending the
+   card record but before staging the envelope, rerun with the original output directory.
+   The signer verifies and stages the exact envelope without collecting the quorum again.
+   If the exact envelope is missing, restore it from the original output before proceeding.
+3. After genesis, prepare the pin advance and sign the next membership epoch with the
+   offline root quorum. Confirm that epoch and digest at the terminal. Read back the
+   signed successor, then publish the exact staged chain, envelope and registry.
+   Propagate that committed chain during the window. Publication leaves finalization
+   incomplete. Preserve the live state and the new chain in the ceremony evidence.
+4. Verify admission on the node under the new epoch before replacing any existing custody
+   copy. On the authenticated node console, take a private RAM copy of the running
+   daemon's configured admission file (default `/run/regalia/admission/admission.json`).
+   Inspect that capture using `python3 -Es -m deploy.baremetal.admission "$capture"`
+   on the node. Require an unexpired normal or single-node admission for the intended
+   node. Check that the node's authenticated `/v1/health/ready` returns HTTP 200. Reread
+   live admission and confirm it is still admitted with the same node, boot ID, session,
+   epoch and full `manifest_digest`. Read the node's boot clock in milliseconds using
+   `python3 -Es -c 'from deploy.baremetal.admission import boottime_ms; print(boottime_ms())'`.
+   If the capture has expired by that reading, take a fresh one and repeat the checks.
+   Run `sha256sum "$capture"` on the node. Record the observed node, epoch, manifest
+   digest, capture SHA-256, boot-clock reading, readiness result and time in private
+   ceremony evidence. Transfer the unchanged capture to the offline kit in RAM via the
+   established private transfer procedure. Keep its raw contents out of logs and custody
+   copies, and discard the temporary capture after the tool confirms it.
+
+   At `kms-pin confirm-admission --node-admission "$node_capture"`, enter
+   `ADMITTED NODE_ID EPOCH MANIFEST_DIGEST ADMISSION_SHA256 BOOTTIME_MS` from the node
+   console readback. The kit checks the capture's hash, exact node and current verified
+   epoch and digest, and whether the record shows a serving lease at the observed node
+   boot time. The admission record and readiness response are unsigned. The operator's
+   console readback establishes their origin and binds the readiness check to the capture.
+   The offline tool cannot cryptographically authenticate the node or HTTP response from
+   the capture. A tuple-only receipt requires a fresh node readback. [Runtime admission and readiness](https://github.com/Digital-Frontier-LDA/regalia-kms/blob/b6ec8c3570e894c8b2e22b393bff62233f038c6f/deploy/baremetal/README.md#L239-L251)
+5. Verify the updated primary against the new signed record. Verify each staged recovery
+   copy against it using the same trusted signing state and independently pinned root.
+   After genesis use the published chain and the independent publication directory.
+   `verify-registry` refuses even a matching copy until the current tip has a confirmed
+   node readback. Only then replace the recovery copies with the verified copies on the
+   custodians' approved break-glass media and close finalization.
+
+```bash
+verify_tools=()                 # Before genesis.
+# After genesis set verify_tools=(--tool-root "$tool_root" --tool-digest "$tool_digest").
+python3 -Es ./offline-keys.py card-record --sealed "$sealed_offline_keys" --cards "$card_facts" \
+  --release-import "$release_import_1" --release-import "$release_import_2" \
+  --kms-dkek-registry "$registry" --state-dir "$current_signing_state" --pin-dir "$pin_dir" --out "$ram_out" \
+  "${verify_tools[@]}"
+```
+
+For the post-genesis membership step, `$successor_card_record` is the record just retained
+in the pending bundle. After a rebuild, pass its envelope first as an additional
+`--successor` so both links from the pinned record are verified.
+
+```bash
+"${pin_command[@]}" prepare --registry "$registry" --successor "$successor_card_record"
+"${pin_command[@]}" sign --state-dir "$current_signing_state" --who "$operator" --out "$ram_out"
+"${pin_command[@]}" verify-pending
+"${pin_command[@]}" publish
+# After the live node checks in step 4:
+"${pin_command[@]}" confirm-admission --node-admission "$node_capture"
+```
+
+If admission fails or stalls after publication, keep the maintenance window open and
+leave the old custody copies in place. Record the failure and preserve the published
+chain, card envelope and registry. Diagnose and correct the cause before trying again.
+Retry from the published tip using `kms-pin intent`, sign a new card record for the
+current registry and use `prepare`, `sign`, `verify-pending` and `publish` to append
+the next membership epoch. The previous tip remains in the chain. Never reinstall the
+older chain or reuse its admission report. Verify admission on the node for the
+corrective epoch, then verify and replace the custody copies in the same order.
+
+The hosted emulator measured **2.779 seconds**, a lower bound for the tool steps in a post-genesis corrective finalization.
+This was wall-clock time from durable intent through both offline-root signing commands,
+verification and publication of the new tip, synthetic admission readback, and replacement
+of a test custody copy. It excluded the preceding token and registry operation, real
+chain propagation, live lease acquisition and node readiness, and time for operators to
+assemble the quorum or handle physical media. It did not measure the production serving gap.
+[Emulator rehearsal log](https://github.com/Digital-Frontier-LDA/regalia-ceremony/actions/runs/47651699556/job/146088989979)
+
+The staging real-TPM harness (`regalia-kms-hhs`) will measure both intervals during the
+owner-approved staging cycle:
+
+- **Total ceremony time — TO BE MEASURED** from the start of the ceremony through
+  verified node re-admission in step 4.
+- **Serving gap — TO BE MEASURED** from activation of the advanced chain on the node
+  through restored readiness (HTTP 200 under the new epoch).
+
+Keep the publication directory and its pending bundle through every interruption. A pending
+advance blocks ordinary verification, open and rebuild. With a saved signed membership
+envelope, `verify-pending` and `publish` can verify or complete only the staged successor
+with the old pin still current, even if the live log is lost. Publication reconstructs a
+missing chain-out or an interrupted write of that exact chain from the verified envelope,
+then verifies the reconstructed file before moving the pin. If required staged artifacts
+are missing and the live state is lost, stop. Do not select an older chain, recreate the
+publication directory or replace the custody copies.
+
+```bash
+./ceremony.sh kms-dkek verify-registry --registry "$recovery_copy" \
+  --card-record "$current_card_record" --pin-dir "$pin_dir" --root-key "$pinned_root_key" "${verify_tools[@]}"
+```
+
+Before genesis, also pass the live `--state-dir`. After genesis pass the verifier flags and
+the current `--chain` if using a chain supplied separately from the publication bundle.
+Verification requires the exact pinned fingerprint and refuses an older chain, even if its
+signature and all associated copies are valid. After genesis it also requires the recorded
+readback for that tip. A rebuilt log preserves the authenticated
+chain-pinned record as its effective baseline when reopening. The rebuild record and its
+immediate successor must be intact. Use the current chain, publication directory and registry
+for both `offline-keys.py card-record --rebuild-from-disc` and `offline-keys.py state-open`.
+Every rebuild and signing-state reopen requires the independent trusted publication directory,
+including for card envelopes signed before registry enrollment. In guided restore, obtain that
+directory from the trusted kit. When the verified post-genesis record has no registry fingerprint,
+rebuild and reopen accept an empty directory or an omitted registry argument. Use the sheet
+only when the independent directory confirms the kit is still pre-genesis. Sheet-only rebuild
+and no-chain open are refused after genesis.
+
+1. **Mint.** Prepare the fresh target under the existing hardened initialization procedure
+   (`hsm-init-hardened.sh`, retry reset off and `--dkek-shares 1`). Attach only that token and
+   check its reader and serial. The ceremony uses `python3-pyscard` to check the token and its
+   one pending share, import, and read back the serial and KCV on one exclusive PC/SC connection.
+   Removing the card invalidates that connection. It refuses registered IDs and tokens, duplicate sets and domains,
+   and targets carrying an active DKEK. It rejects the OpenSC leading-zero password case before
+   reserving or importing a domain. The RAM journal holds the pending shares. The registry
+   reserves the device, token, domain and set before any import. Only a verified KCV publishes
+   the active device record and enables backup. Keep the same private RAM directory for mint
+   and backup.
+
+   ```bash
+   work=$(mktemp -d /dev/shm/kms-dkek.XXXXXX)
+   ./ceremony.sh kms-dkek mint --registry "$registry" --state-dir "$current_signing_state" \
+     --pin-dir "$pin_dir" --device "$device" --work "$work" --reader "$reader" --serial "$token_serial" "${verify_tools[@]}"
+   ```
+
+   If mint stops after reservation, run the same command with `--resume` and the same RAM
+   directory and token. It checks the staged quorum and verifies an already-installed domain
+   or completes import if the token still has one pending share. An interrupted write before
+   reservation can leave a private RAM journal. It cannot authorize backup or import.
+
+2. **Back up.** Use an owner-only directory (0700) on each approved offline custody volume.
+   Pass one directory per backing filesystem in the existing custodian order. The tool records
+   the required publication intent before displaying the first share. Use the offline terminal
+   to copy the device ID, prime, share ID and value onto each holder's blank
+   handwritten form. Type each line back from the form with echo off when prompted.
+   Prepare the blank forms and keep the screen private. Each custody filesystem receives
+   that holder's owner-only plaintext `<device-id>.dkek-share` file as well.
+
+   ```bash
+   ./ceremony.sh kms-dkek backup --registry "$registry" --state-dir "$current_signing_state" --pin-dir "$pin_dir" \
+     --device "$device" --work "$work" \
+     --media "$volume1" --media "$volume2" --media "$volume3" \
+     --media "$volume4" --media "$volume5" --media "$volume6" "${verify_tools[@]}"
+   ```
+
+   The command refuses duplicate backing filesystems and overlap with the RAM or registry
+   volume. Linux ext4, XFS, VFAT and Btrfs custody filesystems are supported when their
+   identity and effective permissions can be verified. Btrfs subvolumes on one filesystem
+   count as one volume. The command checks each opened share file's effective owner and
+   mode (0600) before writing. Use physically separate approved media.
+
+   After handwritten readback, the command syncs and reads the files back. It verifies
+   reconstruction from every k-share quorum and checks that k−1 shares do not recover the
+   password. It records the successful backup in the registry before removing the RAM
+   staging. Retry in the same RAM session and holder order. Reconcile incomplete or
+   conflicting copies in custody before retrying. Update the primary, sign and verify the
+   next card record, then replace the verified recovery copies in the order above. Finish
+   before putting the token into service or ending the session.
+
+3. **Restore.** Retire the original physical token from service. Use the latest trusted
+   registry and the independently recorded device ID. Prepare the replacement with exactly one
+   pending share as in mint. Attach only the replacement and gather exactly k shares for that
+   device. The example uses four.
+
+   ```bash
+   ./ceremony.sh kms-dkek restore --registry "$registry" --state-dir "$current_signing_state" --pin-dir "$pin_dir" --device "$device" \
+     --reader "$reader" --serial "$replacement_serial" --retired-serial "$original_serial" \
+     --share "$share1" --share "$share2" --share "$share3" --share "$share4" "${verify_tools[@]}"
+   ```
+
+   For recovery from handwritten forms, substitute `--paper` for the four `--share` options.
+   Type the four fields from each form on one line as prompted, with terminal echo off.
+   The step refuses foreign, duplicate and insufficient shares before import. It checks the
+   recovered DKEK against the registry before writing to the replacement, checks the KCV on the
+   token afterward, and records the replacement binding and original retirement. Sign the
+   refreshed card record, verify and replace the recovery copies in the order above. If
+   interrupted after reservation, retry with the same target and shares. Keep any target with
+   a different or unavailable KCV out of service. User-key recovery is a separate operation.
+
+4. **Reconcile a pending target.** For an attached replacement, run the command below with
+   `verify` to check its KCV and finalize it if it already holds the correct domain. A pending
+   mint needs `mint --resume` with its staged shares, even when the KCV matches.
+
+   ```bash
+   ./ceremony.sh kms-dkek reconcile --registry "$registry" --state-dir "$current_signing_state" --pin-dir "$pin_dir" --device "$device" \
+     --reader "$reader" --serial "$reserved_serial" --disposition verify "${verify_tools[@]}"
+   ```
+
+   Use `--disposition retire` with the reader and reserved serial after taking an attached
+   target permanently out of service. The command identifies the token and reports whether it
+   sees the expected domain, a different domain, a pending share or an unverifiable state.
+   Use `--disposition quarantine` with the reserved serial and omit the reader only when the
+   reserved target cannot be inspected and is barred from service. If it is found, keep it
+   quarantined. Either disposition permanently reserves that token's identity and releases
+   the pending operation. An abandoned mint also retains its domain and share-set reservation.
+   A failed replacement leaves the original domain binding available for a new replacement.
+   Record the physical retirement or quarantine in the private inventory before reattempting.
+   After reconciliation changes the registry, sign the refreshed card record, verify and
+   replace the recovery copies in the order above.
+
+5. **Retire an activated device after loss of its initial backup.** If the RAM staging is
+   gone and a recoverable quorum survives on custody media or the handwritten forms, use
+   restore. If no quorum survives, take the original token permanently out of service and
+   record its retirement in the private inventory. Use its reader and independently
+   recorded serial to close the unbacked attempt.
+
+   ```bash
+   ./ceremony.sh kms-dkek reconcile --registry "$registry" --state-dir "$current_signing_state" --pin-dir "$pin_dir" --device "$device" \
+     --reader "$reader" --serial "$token_serial" --disposition retire-unbacked "${verify_tools[@]}"
+   ```
+
+   The command checks the attached token's identity and accepts an active binding with an
+   explicit uncompleted backup receipt and no reserved replacement. A previously retired
+   replacement remains permanently reserved. The retirement retains the device ID, attached
+   token, domain and share set in the registry. Sign the refreshed card record, verify and
+   replace the recovery copies in the order above. Mint a new device ID on a different
+   token, then complete and record its backup.
+
 ## 4. Verify before trusting
 Derive the akash address **from the recovered funding mnemonic** and confirm it matches the
 address recorded on the sealed custodian-contact sheet / in the seal registry. Do this OFFLINE with the

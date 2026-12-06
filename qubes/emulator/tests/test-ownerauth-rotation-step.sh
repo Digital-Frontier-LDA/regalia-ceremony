@@ -209,6 +209,9 @@ hdr "the signing state restored from the newest disc and opened (24, d9, 1e)"
 disc_state(){ # a later session whose signing state is on the disc only: $WORK/state is restored from it
   local w; w="$(later_session)" || return 1
   mv "$w/state" "$w.disc/state"
+  mkdir -m 700 "$w/pin" || return 1
+  python3 -Es "$SCRIPTS/offline-keys.py" kms-pin --pin-dir "$w/pin" --sealed "$w.disc/offline/offline-keys.sealed.json" \
+    init --before-genesis >/dev/null || return 1
   printf '%s' "$w"
 }
 rotate_disc(){ # rotate_disc WORK SESSION [EXTRA]: step t with the state restored from WORK.disc/state, the sheet saying SESSION
@@ -218,6 +221,7 @@ rotate_disc(){ # rotate_disc WORK SESSION [EXTRA]: step t with the state restore
     HERE="'"$SCRIPTS"'"; WORK="$WORKDIR"; OA_SHARES_FROM="$WORK/two-shares"; OA_ROTATE_SEALED="$WORK.disc/offline/offline-keys.sealed.json"
     OA_ROTATE_CURRENT="$WORK.disc/ownerauth/ownerauth.record.json"; unset CEREMONY_STATE_DIR
     STATE_FROM="$WORK.disc/state"; STATE_SESSION="$SESS"; STATE_COMPARE=""; STATE_CHAIN=""
+    STATE_KMS_PIN_DIR="$WORK/pin"
     oa_insert_card(){ if [ "$1" = 1 ]; then OA_SERIAL=1001; export CARD_HOME="$T/card1"; else OA_SERIAL=1002; export CARD_HOME="$T/card2"; fi
                       export CARD_SERIAL="$OA_SERIAL"; }
     eval "$EXTRA"

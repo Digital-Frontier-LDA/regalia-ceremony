@@ -896,6 +896,31 @@ init_hsm() {
   return $rc
 }
 
+# ---- Per-device KMS DKEKs (owner ruling (e)/D3) ----------------------------------------
+# A separate entry point so a KMS DKEK session never opens the funding or PIN workflow.
+step_kms_dkek() (
+  local step="${1:-}" scheme=() preflight=()
+  case "$step" in
+    ""|-h|--help)
+      python3 -Es "$HERE/kms-dkek.py" --help
+      return
+      ;;
+    mint)
+      check_scheme || return 1
+      scheme=(--threshold "$(K)" --shares "$(N)")
+      ;;
+    backup|restore|reconcile|fingerprint|verify-registry) ;;
+    *) err "choose a kms-dkek step using --help"; return 1;;
+  esac
+  if [ "${2:-}" != --help ] && [ "${2:-}" != -h ] && [ "${CEREMONY_SIMULATE:-}" != 1 ]; then
+    unset CEREMONY_ALLOW_NONTMPFS CEREMONY_ALLOW_SWAP
+    guard_no_stubs
+    preflight=(--preflight)
+  fi
+  shift
+  python3 -Es "$HERE/kms-dkek.py" "${preflight[@]}" "$step" "$@" "${scheme[@]}"
+)
+
 step_hsm_funding() {
   b "Nitrokey HSM 2 — cold funding wallet (secp256k1, DKEK threshold backup)"
   # ── UNSUPPORTED PATH — OFF BY DEFAULT ───────────────────────────────────────────────────
@@ -2635,7 +2660,7 @@ state_ask() { # state_ask PROMPT SIMULATION_VARIABLE: the operator's answer (a s
 }
 # state_restore SEALED: this session's state directory restored from the newest disc and opened, unless it is already
 state_restore() {
-  local sealed="$1" sd src typed others chain tool_root tool_digest f args=()
+  local sealed="$1" sd src typed others chain tool_root tool_digest pin_dir registry f args=()
   sd="$(state_dir)"
   if [ -e "$sd/regalia-signing-state.json" ]; then info "the signing state is already open in this session ($sd)."; return 0; fi
   [ ! -e "$sd" ] || { err "$sd exists without its marker: remove it (rm -r -- '$sd') and restore again."; return 1; }
@@ -2658,7 +2683,12 @@ state_restore() {
     tool_root="$(state_ask "the image's regalia-kms tree" STATE_TOOL_ROOT)"
     tool_digest="$(state_ask "that tree's digest, from the image's build evidence" STATE_TOOL_DIGEST)"
     args+=(--chain "$chain" --tool-root "$tool_root" --tool-digest "$tool_digest")
+    registry="$(state_ask "the registry directory to check against the pinned card record (blank if unenrolled)" STATE_KMS_REGISTRY)"
+    [ -z "$registry" ] || args+=(--kms-dkek-registry "$registry")
   fi
+  pin_dir="$(state_ask "the trusted kit's KMS publication directory" STATE_KMS_PIN_DIR)"
+  [ -n "$pin_dir" ] || { err "the independent publication directory is required to open signing state"; rm -rf -- "$sd"; return 1; }
+  args+=(--pin-dir "$pin_dir")
   python3 -Es "$HERE/offline-keys.py" state-open --state-dir "$sd" --sealed "$sealed" --session "$typed" ${args[@]+"${args[@]}"} \
     || { err "the signing state was NOT opened (reason above): nothing is restored, nothing was signed."; rm -rf -- "$sd"; return 1; }
   warn "Compare the NEWEST lines above with the sheet before going on."
@@ -3078,7 +3108,8 @@ card_record_sign() {
   shift 2
   { read -r fact1; read -r fact2; } < <(rk_facts match)
   python3 -Es "$HERE/offline-keys.py" card-record --sealed "$sealed" --cards "$WORK/cards/cards.json" \
-      --release-import "$fact1" --release-import "$fact2" --state-dir "$sd" --out "$WORK/cards" "$@" < "$(oa_shares_in)"
+      --release-import "$fact1" --release-import "$fact2" --state-dir "$sd" --out "$WORK/cards" \
+      "$@" < "$(oa_shares_in)"
 }
 card_record_sealed() { # the sealed set the root signs from: step o's in this session, else a later session's archived copy
   if [ -s "$WORK/offline/offline-keys.sealed.json" ]; then printf '%s' "$WORK/offline/offline-keys.sealed.json"
@@ -3741,5 +3772,10 @@ MENU
 # Run the wizard only when executed directly; sourcing (e.g. the test harness)
 # loads the functions without starting the interactive menu.
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
-  main "$@"
+  if [ "${1:-}" = kms-dkek ]; then
+    shift
+    step_kms_dkek "$@"
+  else
+    main "$@"
+  fi
 fi

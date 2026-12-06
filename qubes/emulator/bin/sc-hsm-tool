@@ -22,6 +22,8 @@ Fidelity:
 State lives under $EMU_SCHSM_STATE (default /run/vault-emu/schsm). Throwaway only.
 """
 import argparse
+import ctypes
+import ctypes.util
 import hashlib
 import hmac
 import os
@@ -29,8 +31,10 @@ import re
 import secrets
 import shutil
 import sys
+from pathlib import Path
 
 STATE = os.environ.get("EMU_SCHSM_STATE", "/run/vault-emu/schsm")
+OPENSC_PBE = os.environ.get("EMU_SCHSM_OPENSC_PBE") == "1"
 
 # This model writes DKEK material and (for the recovery drill) a cleartext share password
 # to disk. Force a tight umask so every file it creates is 0600 — never group/world readable.
@@ -254,6 +258,49 @@ def _refuse(*lines):
     sys.exit(1)
 
 
+def _opensc_keyiv(salt, password):
+    # Call the same native KDF as sc-hsm-tool 0.27.1. The ceremony's independent Python
+    # decoder has its own full-block validation and is deliberately absent from the model.
+    lib = ctypes.CDLL(ctypes.util.find_library("crypto"))
+    lib.EVP_aes_256_cbc.restype = lib.EVP_md5.restype = ctypes.c_void_p
+    lib.EVP_BytesToKey.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p,
+                                  ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
+    key, iv = ctypes.create_string_buffer(32), ctypes.create_string_buffer(16)
+    if lib.EVP_BytesToKey(lib.EVP_aes_256_cbc(), lib.EVP_md5(), salt, password,
+                         len(password), 10_000_000, key, iv) != 32:
+        raise ValueError("OpenSSL refused the OpenSC share KDF")
+    return key.raw, iv.raw
+
+
+def _opensc_pbe(password, dkek):
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    salt = secrets.token_bytes(8)
+    key, iv = _opensc_keyiv(salt, password)
+    cipher = Cipher(algorithms.AES(key), modes.CBC(iv)).encryptor()
+    return b"Salted__" + salt + cipher.update(dkek + bytes([16]) * 16) + cipher.finalize()
+
+
+def _open_opensc_pbe(raw, password):
+    from cryptography.hazmat.primitives import padding
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    if len(raw) < 64 or not raw.startswith(b"Salted__"):
+        raise ValueError("invalid OpenSC share")
+    key, iv = _opensc_keyiv(raw[8:16], password)
+    cipher = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
+    unpad = padding.PKCS7(128).unpadder()
+    plaintext = unpad.update(cipher.update(raw[16:64]) + cipher.finalize()) + unpad.finalize()
+    # OpenSC accepts valid CBC padding and copies the first 32 plaintext bytes.
+    return plaintext[:32]
+
+
+def _reported_kcv(path):
+    if OPENSC_PBE and os.environ.get("EMU_SCHSM_ZERO_KCV") == "1":
+        return "0" * 16
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()[:16 if OPENSC_PBE else 8].upper()
+
+
 def _create_password_shares(path, threshold, total):
     if threshold is None or total is None:
         _refuse("Must specify both, --pwd-shares-total and --pwd-shares-threshold",
@@ -267,8 +314,12 @@ def _create_password_shares(path, threshold, total):
                 "Creating DKEK share failed")
     password = _share_password()
     prime, shares = _split(int.from_bytes(password, "big"), threshold, total)
-    salt = secrets.token_bytes(16)
-    blob = _wrap(_share_kek(password, salt), secrets.token_bytes(32))
+    dkek = secrets.token_bytes(32)
+    if OPENSC_PBE:
+        blob = _opensc_pbe(password, dkek)
+    else:
+        salt = secrets.token_bytes(16)
+        blob = DKEK_SHARE_MAGIC + salt + _wrap(_share_kek(password, salt), dkek)
     print("Creating DKEK share (MODEL — SmartCard-HSM emulation).")
     print("The DKEK will be enciphered using a randomly generated 64 bit password.")
     print(f"This password is split using a ({threshold}-of-{total}) threshold scheme.")
@@ -278,7 +329,7 @@ def _create_password_shares(path, threshold, total):
         print(f"Share ID    : {x}")
         print(f"Share value : {_hex_out(y)}")
     with open(path, "wb") as fh:
-        fh.write(DKEK_SHARE_MAGIC + salt + blob)
+        fh.write(blob)
     print(f"DKEK share written to {path}")
 
 
@@ -406,7 +457,14 @@ def import_dkek_share(path, password_spec=None, shares_total=None):
         sys.exit(f"sc-hsm-tool(model): DKEK already complete ({imported}/{required} present) "
                  "— refusing to import an extra share (would corrupt the active DKEK)")
     raw = open(path, "rb").read()
-    if raw[:10] == DKEK_SHARE_MAGIC:
+    if OPENSC_PBE and raw.startswith(b"Salted__"):
+        if shares_total is None or password_spec is not None:
+            _refuse("the OpenSC interop test expects password shares")
+        try:
+            dkek = _open_opensc_pbe(raw, _recreate_password_from_shares(shares_total))
+        except ValueError:
+            _refuse("Error decrypting DKEK share")
+    elif raw[:10] == DKEK_SHARE_MAGIC:
         dkek = _open_password_share(raw[10:26], raw[26:], password_spec, shares_total)
     else:
         dkek = _open_explicit_password_share(sd, path, share_id, raw)
@@ -425,7 +483,7 @@ def import_dkek_share(path, password_spec=None, shares_total=None):
     print(f"DKEK share imported (MODEL). {imported}/{required} present.")
     if remaining <= 0:
         shutil.copyfile(os.path.join(sd, "dkek.accum"), os.path.join(sd, "dkek.active"))
-        kcv = hashlib.sha256(open(os.path.join(sd, "dkek.active"), "rb").read()).hexdigest()[:8].upper()
+        kcv = _reported_kcv(Path(sd) / "dkek.active")
         # Print the key check value using the REAL OpenSC label. Two SmartCard-HSMs hold the
         # same DKEK iff their KCVs match, and the ceremony compares them across devices before
         # cloning — so this line has to look like the tool the wizard will meet on the day.
@@ -614,7 +672,23 @@ def main(argv=None):
         print("  User PIN reset with SO-PIN enabled")
         print("SO-PIN tries left    : 15")
         print(f"User PIN tries left  : {retries}")
-        print("DKEK shares          : 1")
+        if OPENSC_PBE:
+            sd = _state_dir()
+            init = Path(sd) / "card.init"
+            if not init.is_file():
+                print("SmartCard-HSM has never been initialized.")
+                return
+            meta = dict(line.split("=", 1) for line in init.read_text().splitlines())
+            required = int(meta["dkek_shares_required"])
+            remaining = required - int(meta["imported"])
+            print(f"DKEK shares          : {required}")
+            if remaining:
+                print(f"DKEK import pending, {remaining} share(s) still missing")
+            elif (Path(sd) / "dkek.active").is_file():
+                kcv = _reported_kcv(Path(sd) / "dkek.active")
+                print(f"DKEK key check value : {kcv}")
+        else:
+            print("DKEK shares          : 1")
 
 
 if __name__ == "__main__":

@@ -218,6 +218,13 @@ say "CEREMONY chip-card step (SLE-4442: never write to a near-locked card, never
 say "CEREMONY HSM import step (seed-derived key: the card must hold EXACTLY the seed's key)"
 "$HERE/tests/test-hsm-import-step.sh" || suite_failed "test-hsm-import-step.sh"
 
+say "CEREMONY per-device KMS DKEK mint, custody readback and replacement"
+if [ -d /dev/shm ] || [ "${REQUIRE_EMULATOR_DEPS:-0}" = 1 ]; then
+  python3 "$HERE/tests/test_kms_dkek.py" || suite_failed "test_kms_dkek.py"
+else
+  printf '  SKIP: the KMS DKEK ceremony requires Linux RAM staging at /dev/shm\n'
+fi
+
 say "HSM IMPORT DRILL end-to-end (the one-shot hardware proof; every branch before the device arrives)"
 "$HERE/tests/test-hsm-import-drill.sh" || suite_failed "test-hsm-import-drill.sh"
 

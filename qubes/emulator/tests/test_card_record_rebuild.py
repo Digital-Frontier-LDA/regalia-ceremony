@@ -16,6 +16,7 @@ import subprocess
 import tempfile
 import unittest
 import unittest.mock
+from contextlib import nullcontext
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -236,15 +237,20 @@ class WhichBound(unittest.TestCase):
     """7e on #131: the sheet-only bound cannot refuse a rollback to an older disc copy, so it is never the default. A
     rebuild names --chain (after genesis) or --before-genesis, never neither and never both."""
 
-    BASE = ["card-record", "--sealed", "S", "--rebuild-from-disc", "D", "--state-dir", "E", "--out", "O"]
+    BASE = ["card-record", "--sealed", "S", "--rebuild-from-disc", "D", "--state-dir", "E", "--out", "O",
+            "--pin-dir", "P"]
     CHAIN = ["--chain", "C", "--tool-root", "T", "--tool-digest", "ab" * 32]
 
     def run_main(self, extra):
         calls, err = [], io.StringIO()
         rebuild = lambda *a, **k: (calls.append(("rebuild", a[5] if len(a) > 5 else k.get("pin"))) or ({"sequence": 2}, "O/x", "sheet"))
+        store = unittest.mock.Mock()
+        store.head.return_value = {"epoch": 1 if "--chain" in extra else 0}
         with unittest.mock.patch.object(ok, "card_record_rebuild", rebuild), \
-             unittest.mock.patch.object(ok, "chain_pin", lambda *a, **k: (calls.append(("pin",)) or (1, "ab" * 32))), \
-             unittest.mock.patch.object(ok, "root_entry_of", lambda doc: "R"), \
+             unittest.mock.patch.object(ok, "locked_kms_pin_store", return_value=nullcontext(store)), \
+             unittest.mock.patch.object(ok, "bound_kms_pin", lambda *a, **k: (calls.append(("pin",)) or (1, "ab" * 32))), \
+             unittest.mock.patch.object(ok, "sealed_root", lambda path: "R"), \
+             unittest.mock.patch.object(ok, "verify_card_record", lambda *a: {"tool": "test"}), \
              unittest.mock.patch("builtins.open", unittest.mock.mock_open(read_data="{}")), \
              unittest.mock.patch("sys.stderr", err), unittest.mock.patch("sys.stdout", io.StringIO()):
             rc = ok.main(self.BASE + extra)
