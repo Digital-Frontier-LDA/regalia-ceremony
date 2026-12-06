@@ -473,10 +473,10 @@ exec "$TEST_HSM_MODEL" "$@"
         shares = fixture_shares()
         # Extra whitespace distinguishes typed input from the displayed synthetic forms.
         forms = [self.kms.form_line(record, share).replace(" ", "  ").encode("ascii") for share in shares]
-        index, value = shares[0]
+        index, value = shares[-1]
         wrong = self.kms.form_line(record, (index, value ^ 1)).encode("ascii")
         before = self.snapshot()
-        status, transcript = self.drive_handwritten_backup(record, [wrong])
+        status, transcript = self.drive_handwritten_backup(record, [*forms[:-1], wrong])
         self.assertNotEqual(status, 0)
         self.assertIn(b"handwritten share readback differs", transcript)
         self.assertEqual(self.snapshot(), before)
@@ -837,7 +837,10 @@ exec "$TEST_HSM_MODEL" "$@"
             digest = next(line.split()[1] for line in info if line.startswith("  digest "))
             return f"{sequence} {digest[:8]}"
 
-        with ok.locked_kms_registry(registry) as locked, redirect_stderr(shown):
+        # The hosted runner may have swap enabled. Only synthetic shares and keys
+        # reach this signer, just as in the other emulator signing suites.
+        with (ok.locked_kms_registry(registry) as locked, redirect_stderr(shown),
+              patch.dict(os.environ, {"CEREMONY_ALLOW_SWAP": self.env["CEREMONY_ALLOW_SWAP"]})):
             _, path, _ = ok.card_record(sealed, cards, imports, self.state, out, io.StringIO(shares), ask=confirm,
                                        registry_fingerprint=self.kms.registry_digest(locked))
         return path
