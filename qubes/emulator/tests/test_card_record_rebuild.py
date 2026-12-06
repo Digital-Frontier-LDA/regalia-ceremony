@@ -216,6 +216,32 @@ class Rebuild(unittest.TestCase):
         with self.assertRaisesRegex(ok.Refused, "a crashed rebuild left card-record-3.pending.json in OUT: remove it by name and rebuild"):
             self.rebuild(pin=(2, self.d2))
 
+    def test_rebuild_retries_log_file_sync_before_releasing_envelope(self):
+        log = os.path.join(self.state, ok.SIGNING_RECORD)
+        real_sync = os.fsync
+
+        def refuse_rebuilt_log(fd):
+            if os.path.exists(log) and os.path.samestat(os.fstat(fd), os.stat(log)):
+                with open(log, "rb") as file:
+                    if len(file.read().splitlines()) == 2:
+                        raise OSError("rebuilt log file sync interrupted")
+            real_sync(fd)
+
+        with unittest.mock.patch.object(ok.os, "fsync", side_effect=refuse_rebuilt_log):
+            with self.assertRaisesRegex(OSError, "rebuilt log file sync interrupted"):
+                self.rebuild(pin=(2, self.d2))
+            with open(log, "rb") as file:
+                complete = file.read()
+            self.assertEqual(json.loads(complete.splitlines()[-1])["sequence"], 3)
+            with self.assertRaisesRegex(OSError, "rebuilt log file sync interrupted"):
+                self.rebuild(pin=(2, self.d2))
+            self.assertIn("card-record-3.pending.json", os.listdir(self.out))
+            self.assertNotIn("card-record-3.record.json", os.listdir(self.out))
+            with open(log, "rb") as file:
+                self.assertEqual(file.read(), complete)
+        record, path, source = self.rebuild(pin=(2, self.d2))
+        self.assertEqual((self.current(path), source), (record, "chain"))
+
     def test_the_rebuild_record_is_judged_field_by_field(self):
         """As regalia-kms's verify_rebuild (#444): a validly signed rebuild record with a bad field is still refused."""
         from cryptography.hazmat.primitives import serialization

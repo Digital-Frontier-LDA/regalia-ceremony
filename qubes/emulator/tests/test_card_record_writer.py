@@ -327,6 +327,37 @@ class Writer(unittest.TestCase):
             self.sign(first=True)
         self.assertEqual(synced, ["out", "state", "state", "out"])
 
+    def test_a_visible_log_append_must_sync_before_envelope_release(self):
+        self.sign(first=True)
+        log = os.path.join(self.state, ok.SIGNING_RECORD)
+        with open(log, "rb") as file:
+            previous = file.read()
+        real_sync = os.fsync
+
+        def refuse_new_log(fd):
+            info = os.fstat(fd)
+            if os.path.samestat(info, os.stat(log)) and info.st_size > len(previous):
+                raise OSError("card record log file sync interrupted")
+            real_sync(fd)
+
+        with unittest.mock.patch.object(ok.os, "fsync", side_effect=refuse_new_log):
+            with self.assertRaisesRegex(OSError, "card record log file sync interrupted"):
+                self.sign()
+            with open(log, "rb") as file:
+                complete = file.read()
+            self.assertEqual(json.loads(complete[len(previous):])["sequence"], 2)
+            with self.assertRaisesRegex(OSError, "card record log file sync interrupted"):
+                self.sign()
+            self.assertEqual(self.asked, 0)
+            self.assertIn("card-record-2.pending.json", os.listdir(self.out))
+            self.assertNotIn("card-record-2.record.json", os.listdir(self.out))
+            with open(log, "rb") as file:
+                self.assertEqual(file.read(), complete)
+        record, path = self.sign()
+        self.assertTrue(self.recovered)
+        self.assertEqual(self.asked, 0)
+        self.assertEqual(self.current(path), record)
+
     def test_a_crash_after_the_line_is_released_by_the_rerun(self):
         """The line is logged, the release (rename) never happened: the rerun releases exactly that record, and signs
         nothing new."""

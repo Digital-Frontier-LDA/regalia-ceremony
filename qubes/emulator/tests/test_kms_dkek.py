@@ -804,6 +804,45 @@ if [ "$*" = "-4 route show default" ]; then printf 'default dev test0\\n'; fi
         self.assertEqual({key: value for key, value in after.items() if not key.startswith("registry/")},
                          {key: value for key, value in before.items() if not key.startswith("registry/")})
 
+    def test_visible_journal_append_requires_file_sync_before_registry_replay(self):
+        record = self.setup_record(pending_mint=True)
+        pending = self.registry / f"{DEVICE_A}.mint.json"
+        retired = self.registry / f'{DEVICE_A}.{record["domain"][:16]}.retired.json'
+        log = self.state / self.kms.offline.SIGNING_RECORD
+        previous = log.read_bytes()
+        real_sync = os.fsync
+
+        def refuse_new_log(fd):
+            if Path(os.readlink(f"/proc/self/fd/{fd}")) == log and os.fstat(fd).st_size > len(previous):
+                raise OSError("live journal file sync interrupted")
+            real_sync(fd)
+
+        args = Namespace(registry=self.registry, state_dir=self.state)
+        command = ["mint", "--resume", "--registry", str(self.registry), "--state-dir", str(self.state),
+                   "--pin-dir", str(self.pin_dir), "--device", DEVICE_A, "--work", str(self.work),
+                   "--serial", "TESTA", "--reader", "0", "--threshold", "4", "--shares", "6"]
+        with patch.object(os, "fsync", side_effect=refuse_new_log):
+            with self.assertRaisesRegex(OSError, "live journal file sync interrupted"):
+                self.kms.commit_record(args, retired, record, source=pending)
+            appended = log.read_bytes()[len(previous):]
+            self.assertTrue(appended.endswith(b"\n"))
+            self.assertEqual(json.loads(appended)["kind"], self.kms.offline.KMS_REGISTRY_UPDATE)
+            before = self.snapshot()
+            with (patch.dict(os.environ, self.env_for("TESTA", TEST_CARD_CONTACT=str(self.contacts))),
+                  redirect_stderr(io.StringIO()) as shown, redirect_stdout(io.StringIO()) as output):
+                self.assertEqual(self.kms.main(command), 1)
+                self.assertIn("unavailable input, storage or card tool", shown.getvalue())
+                self.assertEqual(output.getvalue(), "")
+            self.assertEqual(self.snapshot(), before)
+            self.assertTrue(pending.is_file())
+            self.assertFalse(retired.exists())
+            self.assertFalse(self.contacts.exists())
+
+        self.mint(resume=True, TEST_CARD_CONTACT=str(self.contacts), refusal="completed an interrupted registry write")
+        self.assertEqual(log.read_bytes(), previous + appended)
+        self.assertEqual(self.kms.read_json(retired), record)
+        self.assertFalse(self.contacts.exists())
+
     def test_import_card_swap_preserves_mint_and_restore_reservations(self):
         self.prepare("TESTA")
         self.prepare("TESTB")
@@ -896,6 +935,50 @@ if [ "$*" = "-4 route show default" ]; then printf 'default dev test0\\n'; fi
 
         with (self.fake_volumes(), patch.object(os, "fsync", side_effect=remember_sync),
               patch.object(self.kms, "commit_record", side_effect=commit)):
+            self.kms.backup(self.backup_args(), record)
+        self.assertFalse(stage.exists())
+        self.assertTrue(self.kms.read_json(self.registry / f"{DEVICE_A}.json")["backed_up"])
+
+    def test_replaced_share_during_transcription_is_synced_before_backup_receipt(self):
+        record = self.setup_record()
+        stage = self.stage(record)
+        target = self.media[0] / f"{DEVICE_A}.dkek-share"
+        for directory, share in zip(self.media, fixture_shares()):
+            self.kms.write_json(directory / target.name, self.kms.share_document(record, share))
+        original = target.read_bytes()
+        before = self.snapshot()
+        real_sync = os.fsync
+
+        for failing in (target, target.parent):
+            replacement_inode = None
+
+            def replace_during_transcription(*_):
+                nonlocal replacement_inode
+                scratch = target.with_suffix(".replacement")
+                scratch.write_bytes(original)
+                scratch.chmod(0o600)
+                replacement_inode = scratch.stat().st_ino
+                self.assertNotEqual(replacement_inode, target.stat().st_ino)
+                os.replace(scratch, target)
+
+            def refuse_replacement_sync(fd):
+                if replacement_inode is not None and Path(os.readlink(f"/proc/self/fd/{fd}")) == failing:
+                    if failing == target:
+                        self.assertEqual(os.fstat(fd).st_ino, replacement_inode)
+                    raise OSError("final custody readback sync interrupted")
+                real_sync(fd)
+
+            self.transcription.side_effect = replace_during_transcription
+            with (self.subTest(failing=failing.name), self.fake_volumes(),
+                  patch.object(os, "fsync", side_effect=refuse_replacement_sync),
+                  self.assertRaisesRegex(OSError, "final custody readback sync interrupted")):
+                self.kms.backup(self.backup_args(), record)
+            self.assertEqual(target.stat().st_ino, replacement_inode)
+            self.assertEqual(self.snapshot(), before)
+            self.assertTrue(stage.is_file())
+
+        self.transcription.side_effect = None
+        with self.fake_volumes():
             self.kms.backup(self.backup_args(), record)
         self.assertFalse(stage.exists())
         self.assertTrue(self.kms.read_json(self.registry / f"{DEVICE_A}.json")["backed_up"])
@@ -1012,6 +1095,35 @@ if [ "$*" = "-4 route show default" ]; then printf 'default dev test0\\n'; fi
         self.restore(paths[:4], TEST_STATUS_SWAP="TESTC", refusal="checked card connection")
         self.assertEqual(self.snapshot(), before)
 
+    def test_mint_resume_refuses_card_swap_before_active_kcv(self):
+        record = self.setup_record(pending_mint=True)
+        self.stage(record)
+        self.prepare("TESTA", active=True)
+        self.prepare("TESTB", active=True)
+        before = self.snapshot()
+        self.mint(resume=True, TEST_STATUS_SWAP="TESTB", TEST_CARD_CONTACT=str(self.contacts),
+                  refusal="checked card connection")
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.contacts.read_text().splitlines(), ["pcsc"])
+        self.mint(resume=True)
+        self.assertEqual(self.kms.read_json(self.registry / f"{DEVICE_A}.json"), record)
+        self.assertFalse(self.calls.exists())
+
+    def test_restore_resume_refuses_card_swap_before_active_kcv(self):
+        record = self.setup_record(replacement="TESTB")
+        paths = self.share_files(record)[:4]
+        self.prepare("TESTB", active=True)
+        self.prepare("TESTA", active=True)
+        before = self.snapshot()
+        self.restore(paths, TEST_STATUS_SWAP="TESTA", TEST_CARD_CONTACT=str(self.contacts),
+                     refusal="checked card connection")
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.contacts.read_text().splitlines(), ["pcsc"])
+        self.restore(paths)
+        activated = self.kms.read_json(self.registry / f"{DEVICE_A}.json")
+        self.assertEqual(activated, dict(record, token=record["replacement"], replacement=None, retired=[record["token"]]))
+        self.assertFalse(self.calls.exists())
+
     def test_retire_unbacked_refuses_card_removal_before_closing(self):
         self.setup_record()
         self.prepare("TESTA", active=True)
@@ -1113,6 +1225,67 @@ if [ "$*" = "-4 route show default" ]; then printf 'default dev test0\\n'; fi
                                 capture_output=True, check=True, text=True, timeout=30)
         self.assertIn("init-post-genesis", result.stdout.splitlines())
         self.assertNotIn("--before-genesis", result.stdout.splitlines())
+
+    def test_pre_genesis_pin_init_syncs_containing_directory(self):
+        ok = self.kms.offline
+        sealed, *_ = self.signing_material()
+        kit = self.root / "kit"
+        pin = kit / "new-pin"
+        pin.mkdir(mode=0o700, parents=True)
+        argv = ["kms-pin", "--pin-dir", str(pin), "--sealed", sealed, "init", "--before-genesis"]
+        real_sync = ok._fsync_dir
+
+        def refuse_kit_sync(path):
+            if Path(path).resolve() == kit:
+                raise OSError("publication containing directory sync interrupted")
+            real_sync(path)
+
+        with (patch.object(ok, "_fsync_dir", side_effect=refuse_kit_sync),
+              redirect_stderr(io.StringIO()) as shown, redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(ok.main(argv), 1)
+            self.assertIn("publication containing directory sync interrupted", shown.getvalue())
+            self.assertEqual(output.getvalue(), "")
+        self.assertEqual(list(pin.iterdir()), [])
+        self.offline_command(argv)
+        self.assertTrue((pin / "current.json").is_file())
+
+    def test_state_open_refuses_state_directory_sync_with_healthy_pin(self):
+        ok = self.kms.offline
+        sealed, *_ = self.signing_material()
+        log = self.state / ok.SIGNING_RECORD
+        previous, pointer = log.read_bytes(), (self.pin_dir / "current.json").read_bytes()
+        argv = ["state-open", "--sealed", sealed, "--state-dir", str(self.state),
+                "--pin-dir", str(self.pin_dir), "--session", "0"]
+        real_sync = ok._fsync_dir
+        synced = set()
+
+        def refuse_state_sync(path):
+            directory = Path(path).resolve()
+            if directory == self.state:
+                raise OSError("state-open state directory sync interrupted")
+            real_sync(path)
+            synced.add(directory)
+
+        with (patch.object(ok, "_fsync_dir", side_effect=refuse_state_sync),
+              redirect_stderr(io.StringIO()) as shown, redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(ok.main(argv), 1)
+            self.assertIn("state-open state directory sync interrupted", shown.getvalue())
+            self.assertEqual(output.getvalue(), "")
+        self.assertIn(self.pin_dir, synced)
+        self.assertEqual((self.pin_dir / "current.json").read_bytes(), pointer)
+        self.assertEqual(log.read_bytes(), previous)
+        self.offline_command(argv)
+        self.assertEqual(len(log.read_bytes().splitlines()), len(previous.splitlines()) + 1)
+
+    def test_runbook_routes_visible_staged_envelope_to_prepare(self):
+        guide = (EMU.parent / "recovery" / "RECOVERY-TECHNICAL.md").read_text()
+        step = guide.split("2. Sign the next card record", 1)[1].split("\n3. After genesis", 1)[0]
+        step = " ".join(step.split())
+        self.assertRegex(step, r"exact `card-envelope-<sequence>\.json` in the pending bundle\. "
+                               r"If it is visible, use that file as `--successor` in `kms-pin prepare`")
+        self.assertIn("with the rebuild predecessor first", step)
+        self.assertIn("If there is no staged file, rerun the signer with the original output directory.", step)
+        self.assertIn("If both copies are missing, stop until the exact envelope can be recovered.", step)
 
     def test_reconcile_retired_or_unavailable_target(self):
         for disposition in ("retire", "quarantine"):
@@ -1804,6 +1977,27 @@ if [ "$*" = "-4 route show default" ]; then printf 'default dev test0\\n'; fi
                     legacy_digest = self.kms.offline.kms_registry_digest({})
                     manifest_digest = hashlib.sha256(json.dumps(legacy_manifest, ensure_ascii=True, sort_keys=True,
                                                                separators=(",", ":")).encode()).hexdigest()
+                    with self.subTest("first post-genesis pin syncs its containing directory"):
+                        kit = self.root / "post-genesis-kit"
+                        pin_in_kit = kit / "fresh-pin"
+                        pin_in_kit.mkdir(mode=0o700, parents=True)
+                        command = [pin_in_kit if arg == first_pin else arg
+                                   for arg in [*init_archive, f"1:{manifest_digest}"]]
+                        real_sync = ok._fsync_dir
+
+                        def refuse_kit_sync(path):
+                            if Path(path).resolve() == kit:
+                                raise OSError("publication containing directory sync interrupted")
+                            real_sync(path)
+
+                        with (patch.dict(os.environ, self.env), patch.object(ok, "_fsync_dir", side_effect=refuse_kit_sync),
+                              redirect_stderr(io.StringIO()) as shown, redirect_stdout(io.StringIO()) as output):
+                            self.assertEqual(ok.main(list(map(str, command))), 1)
+                            self.assertIn("publication containing directory sync interrupted", shown.getvalue())
+                            self.assertEqual(output.getvalue(), "")
+                        self.assertEqual(list(pin_in_kit.iterdir()), [])
+                        self.offline_command(command)
+                        self.assertEqual(json.loads((pin_in_kit / "current.json").read_bytes())["digest"], manifest_digest)
                     with self.subTest("first pin retries an abandoned pointer scratch file only for the exact bundle"):
                         stopped = self.root / "stopped-first-pin"
                         stopped.mkdir(mode=0o700)
