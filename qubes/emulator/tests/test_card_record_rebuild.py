@@ -194,6 +194,18 @@ class Rebuild(unittest.TestCase):
         with unittest.mock.patch.object(ok.os, "rename", side_effect=OSError("power cut")):
             with self.assertRaises(OSError):
                 self.rebuild(pin=(2, self.d2))
+        sync_directory = ok._fsync_dir
+
+        def refuse_log_parent(path):
+            if path == self.state:
+                raise OSError("rebuild log parent sync interrupted")
+            sync_directory(path)
+
+        with unittest.mock.patch.object(ok, "_fsync_dir", side_effect=refuse_log_parent):
+            with self.assertRaisesRegex(OSError, "rebuild log parent sync interrupted"):
+                self.rebuild(pin=(2, self.d2), typed=["unused"])
+        self.assertIn("card-record-3.pending.json", os.listdir(self.out))
+        self.assertNotIn("card-record-3.record.json", os.listdir(self.out))
         record, path, source = self.rebuild(pin=(2, self.d2), typed=["unused"])
         self.assertEqual((record["sequence"], os.path.basename(path), source), (3, "card-record-3.record.json", "chain"))
         self.assertEqual(self.current(path)["sequence"], 3)

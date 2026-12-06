@@ -339,6 +339,18 @@ class Writer(unittest.TestCase):
         lines = open(os.path.join(self.state, ok.SIGNING_RECORD)).read().splitlines()
         self.assertEqual(len(lines), 2)
         self.assertIs(ok.os.rename, real_rename)
+        sync_directory = ok._fsync_dir
+
+        def refuse_log_parent(path):
+            if path == self.state:
+                raise OSError("card signing log parent sync interrupted")
+            sync_directory(path)
+
+        with unittest.mock.patch.object(ok, "_fsync_dir", side_effect=refuse_log_parent):
+            with self.assertRaisesRegex(OSError, "card signing log parent sync interrupted"):
+                self.sign()
+        self.assertIn("card-record-2.pending.json", os.listdir(self.out))
+        self.assertNotIn("card-record-2.record.json", os.listdir(self.out))
         record, path = self.sign()
         self.assertEqual((record["sequence"], os.path.basename(path), self.recovered), (2, "card-record-2.record.json", True))
         self.assertEqual(len(open(os.path.join(self.state, ok.SIGNING_RECORD)).read().splitlines()), 2, "nothing new was logged")

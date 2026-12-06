@@ -2101,6 +2101,12 @@ def load_card_facts(cards_path, release_paths):
     return cards, release_from_imports(release_paths)
 
 
+def release_card_envelope(pending, final, state_dir, out):
+    _fsync_dir(state_dir)
+    os.rename(pending, final)
+    _fsync_dir(out)
+
+
 def card_record(sealed_path, cards_path, release_paths, state_dir, out, stream, first=False, ask=_tty_ask, now=None, *,
                 registry_fingerprint=None, checked_facts=None):
     """Sign the next card-ceremony record with the root (the k offline shares on `stream`), as regalia-kms#403 and the
@@ -2173,8 +2179,7 @@ def card_record(sealed_path, cards_path, release_paths, state_dir, out, stream, 
                           % (n, os.path.basename(kept), n + 1)) from None
         final = path.replace(".pending.json", ".record.json")
         require(not os.path.lexists(final), "%s exists beside its pending copy" % final)
-        os.rename(path, final)
-        _fsync_dir(out)
+        release_card_envelope(path, final, state_dir, out)
         return record, final, True
     sequence = newest + 1
     supersedes = card_lines[-1]["digest"] if card_lines else ""
@@ -2227,9 +2232,7 @@ def card_record(sealed_path, cards_path, release_paths, state_dir, out, stream, 
             os.fsync(f.fileno())
         _fsync_dir(state_dir)
     append_card_record_line(state_dir, record, now)       # the log names it BEFORE it is released
-    _fsync_dir(state_dir)
-    os.rename(pending_path, final_path)
-    _fsync_dir(out)
+    release_card_envelope(pending_path, final_path, state_dir, out)
     return record, final_path, False
 
 
@@ -2268,8 +2271,7 @@ def card_record_rebuild(sealed_path, disc_record, state_dir, out, stream, pin=No
                     card_registry_fingerprint(record) == card_registry_fingerprint(old),
                     "the interrupted rebuild has a different freshness source or registry fingerprint")
             require(not os.path.lexists(final_path), "%s exists beside its pending copy" % final_path)
-            os.rename(pending_path, final_path)
-            _fsync_dir(out)
+            release_card_envelope(pending_path, final_path, state_dir, out)
             return record, final_path, lines[0]["source"]
     for name in (SIGNING_STATE, SIGNING_RECORD, REBUILD_RECORD):
         require(not os.path.lexists(os.path.join(state_dir, name)),
@@ -2331,9 +2333,7 @@ def card_record_rebuild(sealed_path, disc_record, state_dir, out, stream, pin=No
     _append_line(state_dir, {"kind": BASELINE_KIND, "sequence": n, "digest": digest, "key": root_hex, "at": stamp, "source": source}, lambda existing, data: None)
     write_new(os.path.join(out, "card-record-rebuild-%d.record.json" % n), signed_rebuild, 0o644)     # for the disc
     append_card_record_line(state_dir, record, now)       # the log names N+1 BEFORE it is released
-    _fsync_dir(state_dir)
-    os.rename(pending_path, final_path)
-    _fsync_dir(out)
+    release_card_envelope(pending_path, final_path, state_dir, out)
     return record, final_path, source
 
 
