@@ -285,7 +285,9 @@ signature and all associated copies are valid. A rebuilt log preserves the authe
 chain-pinned record as its effective baseline when reopening. The rebuild record and its
 immediate successor must be intact. Use the current chain, publication directory and registry
 for both `offline-keys.py card-record --rebuild-from-disc` and `offline-keys.py state-open`.
-Sheet-only rebuild and no-chain open are refused after genesis.
+Every rebuild requires the independent trusted publication directory, including for card
+envelopes signed before registry enrollment. Use the sheet only when that directory confirms
+the kit is still pre-genesis. Sheet-only rebuild and no-chain open are refused after genesis.
 
 1. **Mint.** Prepare the fresh target under the existing hardened initialization procedure
    (`hsm-init-hardened.sh`, retry reset off and `--dkek-shares 1`). Attach only that token and

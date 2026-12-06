@@ -19,7 +19,7 @@ to the break-glass key.
     python3 -Es offline-keys.py card-record --sealed FILE --cards FILE --release-import FILE --release-import FILE
                                      --state-dir DIR --out DIR [--first-card-record]
     python3 -Es offline-keys.py card-record --sealed FILE --rebuild-from-disc DISC/card-record-N.record.json
-                                     --state-dir EMPTY --out DIR (--chain C --tool-root DIR --tool-digest HEX | --before-genesis)
+                                     --pin-dir DIR --state-dir EMPTY --out DIR (--chain C --tool-root DIR --tool-digest HEX | --before-genesis)
                                           (a lost state dir; after genesis the chain bounds it, before it only the sheet)
                                           (the k shares on standard input; the confirmation from the terminal)
     python3 -Es offline-keys.py verify-record --record FILE --sealed FILE
@@ -2523,12 +2523,16 @@ def kms_pin_command(args):
             print(f"Chain, card envelope and registry: {store.directory / successor['bundle']}")
 
 
-def bound_kms_pin(store, chain, registry):
+def bound_kms_pin(store, chain, registry, *, allow_unenrolled=False):
     head = store.head()
-    require(chain and registry, "post-genesis KMS recovery needs --chain and --kms-dkek-registry")
+    require(chain, "post-genesis KMS recovery needs --chain")
     _, _, record = store.current(head, chain_path=chain)
-    with locked_kms_directory(registry, "trusted registry") as locked:
-        store.check_registry(kms_registry_files(locked), record)
+    if registry:
+        with locked_kms_directory(registry, "trusted registry") as locked:
+            store.check_registry(kms_registry_files(locked), record, allow_empty=allow_unenrolled)
+    else:
+        require(allow_unenrolled and card_registry_fingerprint(record) is None,
+                "post-genesis KMS recovery needs --kms-dkek-registry for the pinned fingerprint")
     return card_pin_tuple(record)
 
 
@@ -2549,7 +2553,7 @@ def main(argv=None):
     c.add_argument("--cards", help="the developer cards' facts: {owner_keys, ownerauth_recipients, ssh_signers} (not with --rebuild-from-disc)")
     c.add_argument("--release-import", action="append", default=[], help="a release card's import facts (developer-keys.py); twice")
     c.add_argument("--kms-dkek-registry", type=Path, help="current primary offline KMS DKEK registry to fingerprint and sign")
-    c.add_argument("--pin-dir", type=Path, help="independent trusted KMS publication directory")
+    c.add_argument("--pin-dir", type=Path, help="independent trusted publication directory, required for every rebuild")
     c.add_argument("--state-dir", required=True, help="the laptop's signing state directory, shared with manifest sign")
     c.add_argument("--out", required=True)
     c.add_argument("--first-card-record", action="store_true", help="the first: creates the state directory's marker")
@@ -2557,9 +2561,8 @@ def main(argv=None):
                    "record, re-signed as the next into an EMPTY --state-dir")
     c.add_argument("--chain", help="with --rebuild-from-disc, after genesis: the chain (from any node); its card_record pin is "
                    "computed by regalia-kms's verifier from --tool-root, never typed")
-    c.add_argument("--before-genesis", action="store_true", help="with --rebuild-from-disc, ONLY before genesis (no chain "
-                   "exists yet): the sheet's values are the only bound, which cannot refuse an older disc copy. Never the default: "
-                   "a rebuild names --chain or this")
+    c.add_argument("--before-genesis", action="store_true", help="use the sheet only when the independent publication directory "
+                   "confirms the kit is still pre-genesis")
     c.add_argument("--tool-root", help="with --chain: the image's regalia-kms tree")
     c.add_argument("--tool-digest", help="with --chain: the ceremony kit's pinned digest for the reviewed regalia-kms commit, typed "
                    "from that evidence; never computed from the tree it checks")
@@ -2757,25 +2760,21 @@ def main(argv=None):
             require(not (chained and args.before_genesis), "--chain and --before-genesis are the two cases: one, not both")
             if chained:
                 require(args.chain and args.tool_root and args.tool_digest, "--chain takes --tool-root and --tool-digest")
+            require(args.pin_dir, "rebuild needs the independent trusted --pin-dir")
             root = sealed_root(args.sealed)
             with open(args.rebuild_from_disc, "rb") as file:
                 old = verify_card_record(json.loads(file.read(1 << 20)), root)
-            require(args.pin_dir or not (args.kms_dkek_registry or card_registry_fingerprint(old)),
-                    "KMS rebuild needs the independent trusted --pin-dir")
-            with ExitStack() as stack:
-                if args.pin_dir:
-                    store = stack.enter_context(locked_kms_pin_store(args.pin_dir, root, args.tool_root, args.tool_digest,
-                                                                    separate_from=(args.kms_dkek_registry, args.state_dir)))
-                    if store.head()["epoch"]:
-                        require(not args.before_genesis, "sheet-only rebuild is refused after genesis")
-                        pin = bound_kms_pin(store, args.chain, args.kms_dkek_registry)
-                    else:
-                        require(not chained, "adopt the independently current chain before rebuilding post-genesis KMS state")
+            with locked_kms_pin_store(args.pin_dir, root, args.tool_root, args.tool_digest,
+                                     separate_from=(args.kms_dkek_registry, args.state_dir)) as store:
+                if store.head()["epoch"]:
+                    require(not args.before_genesis, "sheet-only rebuild is refused after genesis")
+                    pin = bound_kms_pin(store, args.chain, args.kms_dkek_registry, allow_unenrolled=True)
+                else:
+                    require(not chained, "adopt the independently current chain before rebuilding post-genesis KMS state")
+                    if args.kms_dkek_registry or card_registry_fingerprint(old):
                         require(args.kms_dkek_registry, "KMS rebuild needs --kms-dkek-registry")
                         with locked_kms_directory(args.kms_dkek_registry, "trusted registry") as registry:
                             store.check_registry(kms_registry_files(registry), old)
-                elif chained:
-                    pin = chain_pin(args.chain, root, args.tool_root, args.tool_digest)
                 record, path, source = card_record_rebuild(args.sealed, args.rebuild_from_disc, args.state_dir, args.out, sys.stdin, pin)
             print("REBUILT, %s-bounded: card record %d superseded by %d (%s); the state directory %s holds the marker, the "
                   "baseline and the rebuild record" % (source, record["sequence"] - 1, record["sequence"], path, args.state_dir))
