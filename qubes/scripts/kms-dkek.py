@@ -286,23 +286,29 @@ def commit_record(args, destination, record, *, source=None, replace=False):
     publish_registry_write(args.registry, change)
 
 
-def require_current_registry(args, expected=""):
+def require_current_registry(args, *, expected, previous):
     update, signed = offline.read_kms_registry_state(args.state_dir)
     require(update, "enroll the primary KMS DKEK registry with the direct card signer first")
-    require(not expected or update["fingerprint"] == expected,
-            "live registry journal does not match the independent publication intent")
     files = offline.kms_registry_files(args.registry)
     digest = offline.kms_registry_digest(files)
-    if digest == update["fingerprint"]:
-        return
     intent = args.registry / REGISTRY_UPDATE
-    require(not signed and digest == update["previous"] and intent.is_file(),
-            "registry differs from the trusted signing state's latest registry update")
+    missing_append = bool(expected and update["fingerprint"] != expected)
+    if missing_append:
+        require(digest == previous == update["fingerprint"] and intent.is_file(),
+                "live registry journal does not match the independent publication intent")
+    else:
+        if digest == update["fingerprint"]:
+            return
+        require(not signed and digest == update["previous"] and intent.is_file(),
+                "registry differs from the trusted signing state's latest registry update")
     change = read_json(intent, private=True)
     require(isinstance(change, dict) and set(change) == {"source", "destination", "record", "replace"},
             "invalid staged registry write")
-    require(offline.kms_registry_digest(updated_files(files, change)) == update["fingerprint"],
+    target = expected if missing_append else update["fingerprint"]
+    require(offline.kms_registry_digest(updated_files(files, change)) == target,
             "staged registry write differs from the trusted signing state")
+    if missing_append:
+        offline.note_kms_registry_update(args.state_dir, previous, target)
     publish_registry_write(args.registry, change)
     raise offline.Refused("completed an interrupted registry write; retry on the current primary")
 
@@ -688,7 +694,7 @@ def main(argv=None):
                 else:
                     require(not offline.after_genesis(lines),
                             "adopt the independently current chain before using a post-genesis registry")
-                require_current_registry(args, expected=head["target"])
+                require_current_registry(args, expected=head["target"], previous=head["previous_registry"])
             records, pending, seen = registry_records(args.registry)
             if args.preflight:
                 gate = HERE / "go-nogo.sh"

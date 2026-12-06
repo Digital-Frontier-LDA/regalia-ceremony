@@ -226,8 +226,10 @@ After each completed backup, restore or retirement, finish the change in this or
    `--tool-root` and `--tool-digest`. Before card writes or custody output, the tool checks
    the registry against the trusted journal and records durable publication intent before
    committing a change. Use the same primary, publication directory and live signing state
-   for retries. If both journals authorize an exact interrupted registry write, the tool
-   completes it and asks you to retry. Preserve the staged write and the live primary.
+   for retries. The tool can finish the exact staged write when the publication journal
+   authorizes its predecessor and target, even if the live journal append was interrupted.
+   It stops after replay and asks you to retry before any card or custody operation.
+   Preserve the staged write and the live primary.
 2. Sign the next card record against the updated primary and the same signing state.
    Use the command below with the current card facts and release-import records.
    Supply the signing quorum on standard input and confirm the new sequence and digest

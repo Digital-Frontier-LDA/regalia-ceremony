@@ -76,11 +76,15 @@ class PinStore:
 
     def head(self):
         document = json.loads(read_bytes(self.directory / HEAD, 4096))
-        self.offline._exact(document, ("root", "epoch", "digest", "bundle", "pending", "target"), "current chain evidence")
+        if isinstance(document, dict):
+            document.setdefault("previous_registry", "")
+        self.offline._exact(document, ("root", "epoch", "digest", "bundle", "pending", "target", "previous_registry"),
+                            "current chain evidence")
         self.require(document["root"] == self.root and type(document["epoch"]) is int and document["epoch"] >= 0,
                      "trusted publication directory belongs to another root or has an invalid epoch")
         if document["epoch"] == 0:
-            self.require(all(document[key] == "" for key in ("digest", "bundle", "pending", "target")), "invalid pre-genesis chain evidence")
+            self.require(all(document[key] == "" for key in ("digest", "bundle", "pending", "target", "previous_registry")),
+                         "invalid pre-genesis chain evidence")
         else:
             self.require_persistent()
             self.require(isinstance(document["digest"], str) and HEX.fullmatch(document["digest"]), "invalid current tip digest")
@@ -90,11 +94,15 @@ class PinStore:
             self.require(isinstance(document["target"], str) and
                          (HEX.fullmatch(document["target"]) if document["pending"] else document["target"] == ""),
                          "invalid pending registry fingerprint")
+            previous = document["previous_registry"]
+            self.require(previous == "" or (document["pending"] and isinstance(previous, str) and HEX.fullmatch(previous)),
+                         "invalid preceding registry fingerprint")
         return document
 
     def init(self):
         self.require(not list(self.directory.iterdir()), "initialize only an empty trusted publication directory")
-        self.store(self.directory / HEAD, {"root": self.root, "epoch": 0, "digest": "", "bundle": "", "pending": "", "target": ""})
+        self.store(self.directory / HEAD, {"root": self.root, "epoch": 0, "digest": "", "bundle": "", "pending": "",
+                                          "target": "", "previous_registry": ""})
 
     def verify_chain(self, path):
         return self.verify_chain_bytes(read_bytes(path))
@@ -204,7 +212,7 @@ class PinStore:
             self.begin(head, previous)
             head = self.head()
             self.require(head["target"] == previous, "registry differs from the publication intent")
-            self.store(self.directory / HEAD, dict(head, target=fingerprint), replace=True)
+            self.store(self.directory / HEAD, dict(head, target=fingerprint, previous_registry=previous), replace=True)
 
     def pending_bundle(self, head):
         self.require(head["pending"], "record pending pin-advance intent first")
@@ -269,7 +277,8 @@ class PinStore:
                       else self.verify_chain_bytes(self.offline.canonical(appended)))
         self.require(chain == appended and tip == candidate,
                      "signed successor does not extend the current tip with the exact staged proposal")
-        successor = dict(head, epoch=tip["epoch"], digest=manifest_digest(tip), bundle=bundle.name, pending="", target="")
+        successor = dict(head, epoch=tip["epoch"], digest=manifest_digest(tip), bundle=bundle.name, pending="",
+                         target="", previous_registry="")
         if not check_only:
             # The signed artifacts are already durable. Only this atomic pointer change makes the pin current.
             if not path.exists():
