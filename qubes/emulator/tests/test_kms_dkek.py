@@ -31,6 +31,8 @@ from unittest.mock import patch
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from kms_dkek_test_card import smartcard_modules
+
 EMU = Path(__file__).resolve().parents[1]
 SCRIPTS = EMU.parent / "scripts"
 MODEL = EMU / "bin" / "sc-hsm-tool"
@@ -1544,7 +1546,7 @@ if [ "$*" = "-4 route show default" ]; then printf 'default dev test0\\n'; fi
                    "--disposition", "retire-unbacked", *tools]
         old_umask = os.umask(0o077)
         try:
-            with (patch.dict(os.environ, self.env_for("TESTA")),
+            with (patch.dict(os.environ, self.env_for("TESTA")), patch.dict(sys.modules, smartcard_modules()),
                   patch.object(ok, "note_kms_registry_update", side_effect=SystemExit("interrupted before live append")),
                   self.assertRaisesRegex(SystemExit, "interrupted before live append")):
                 self.kms.main(command)

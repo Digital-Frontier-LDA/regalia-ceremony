@@ -74,12 +74,18 @@ class Connection:
         return [required, required - imported, *kcv], 0x90, 0
 
 
+def smartcard_modules():
+    return {
+        "smartcard": ModuleType("smartcard"),
+        "smartcard.Exceptions": SimpleNamespace(SmartcardException=SmartcardException),
+        "smartcard.System": SimpleNamespace(readers=lambda: [SimpleNamespace(createConnection=Connection)]),
+        "smartcard.scard": SimpleNamespace(SCARD_SHARE_EXCLUSIVE=1),
+    }
+
+
 if __name__ == "__main__":
     assert sys.argv[1] == "-Es" and Path(sys.argv[2]).name == "kms-dkek.py"
-    sys.modules["smartcard"] = ModuleType("smartcard")
-    sys.modules["smartcard.Exceptions"] = SimpleNamespace(SmartcardException=SmartcardException)
-    sys.modules["smartcard.System"] = SimpleNamespace(readers=lambda: [SimpleNamespace(createConnection=Connection)])
-    sys.modules["smartcard.scard"] = SimpleNamespace(SCARD_SHARE_EXCLUSIVE=1)
+    sys.modules.update(smartcard_modules())
     sys.dont_write_bytecode = True
     sys.argv = sys.argv[2:]
     runpy.run_path(sys.argv[0], run_name="__main__")
