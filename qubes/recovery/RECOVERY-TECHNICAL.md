@@ -220,9 +220,12 @@ Use this procedure for a kit that reached genesis before it had a publication di
 Take the current epoch and full manifest digest from the independently verified fleet or
 ceremony master record. Obtain the chain and matching signed card envelope separately. On
 the trusted kit volume create a private 0700 directory, separate from the registry and
-signing state, then run:
+signing state. Skip the pre-genesis initializer and the initial `adopt` above. Run this
+block in a fresh shell with the trusted kit paths and observed tip set:
 
 ```bash
+pin_command=(python3 -Es ./offline-keys.py kms-pin --pin-dir "$pin_dir" --sealed "$sealed_offline_keys"
+  --tool-root "$tool_root" --tool-digest "$tool_digest")
 "${pin_command[@]}" init-post-genesis --chain "$current_chain" --card-record "$current_card_record" \
   --registry "$registry" --expect-tip "$independent_epoch_and_digest"
 ```
@@ -268,9 +271,12 @@ Finish each registry change in this order.
    Supply the signing quorum on standard input and confirm the new sequence and digest
    at the terminal. After genesis, pass the same verifier flags. The signer also retains
    the signed envelope in the durable pending bundle. If it stops after appending the
-   card record but before staging the envelope, rerun with the original output directory.
-   The signer verifies and stages the exact envelope without collecting the quorum again.
-   If the exact envelope is missing, restore it from the original output before proceeding.
+   card record, check for the exact `card-envelope-<sequence>.json` in the pending bundle.
+   If it is visible, use that file as `--successor` in `kms-pin prepare`, with the rebuild
+   predecessor first when required. Preparation verifies the envelope and registry and syncs
+   the bundle. If there is no staged file, rerun the signer with the original output directory.
+   That retry verifies and stages the exact envelope without collecting the quorum again.
+   If both copies are missing, stop until the exact envelope can be recovered.
 3. After genesis, prepare the pin advance and sign the next membership epoch with the
    offline root quorum. Confirm that epoch and digest at the terminal. Read back the
    signed successor, then publish the exact staged chain, envelope and registry.

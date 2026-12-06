@@ -22,6 +22,10 @@ class Connection:
             raise AssertionError("the import must hold an exclusive card connection")
         self.card = Path(os.environ["EMU_SCHSM_STATE"])
         self.serial = os.environ["TEST_TOKEN"]
+        marker = os.environ.get("TEST_MINT_SWAP_AFTER_CREATE")
+        if marker and Path(marker).is_file():
+            self.serial = "TESTB"
+            self.card = self.card.with_name(self.serial)
         self.selected = False
         if contact := os.environ.get("TEST_CARD_CONTACT"):
             with open(contact, "a") as log:
@@ -43,6 +47,8 @@ class Connection:
             return list(certificate[offset:offset + command[-1]]), 0x62, 0x82
         if not command.startswith(bytes.fromhex("80520000")):
             raise AssertionError("unexpected SmartCard-HSM command")
+        if command[4:] == b"\x00" and os.environ.get("TEST_STATUS_SWAP"):
+            raise SmartcardException("card removed between identity and status")
         init = self.card / "card.init"
         meta = dict(line.split("=", 1) for line in init.read_text().splitlines())
         required, imported = int(meta["dkek_shares_required"]), int(meta.get("imported", "0"))

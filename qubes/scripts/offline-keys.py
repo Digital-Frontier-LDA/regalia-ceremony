@@ -1729,7 +1729,7 @@ def latest_kms_registry_update(lines, root):
 
 def read_kms_registry_state(state_dir):
     root = _signing_state_root(state_dir, _state_dir_info(state_dir))
-    lines = read_signing_state(state_dir, root)
+    lines = kms_live_state(state_dir, root)
     require(card_lines_of(lines, root), "the KMS DKEK registry needs an established card signing state")
     return latest_kms_registry_update(lines, root)
 
@@ -2009,23 +2009,36 @@ def locked_kms_context(registry, state_dir):
             yield primary, f"{state}/."
 
 
-def read_dkek_json(path, *, private=False):
+def read_dkek_json(path, *, private=False, sync_parent=False):
     import stat
     limit = 16_384
-    # A FIFO or device on custody media must not block or feed a stream of data.
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as file:
-        info = os.fstat(file.fileno())
-        require(stat.S_ISREG(info.st_mode), "DKEK input must be a regular file")
-        if private:
-            require(info.st_uid == os.geteuid() and not info.st_mode & 0o077,
-                    "custody share must be owner-only")
-        data = file.read(limit + 1)
-    require(len(data) <= limit, "oversized DKEK record")
-    return json.loads(data)
+    with ExitStack() as stack:
+        parent = None
+        if sync_parent:
+            path = Path(path)
+            parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            stack.callback(os.close, parent)
+            path = path.name
+        # A FIFO or device on custody media must not block or feed a stream of data.
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        with os.fdopen(fd, "rb") as file:
+            info = os.fstat(file.fileno())
+            require(stat.S_ISREG(info.st_mode), "DKEK input must be a regular file")
+            if private:
+                require(info.st_uid == os.geteuid() and not info.st_mode & 0o077,
+                        "custody share must be owner-only")
+            data = file.read(limit + 1)
+            require(len(data) <= limit, "oversized DKEK record")
+            document = json.loads(data)
+            if parent is not None:
+                os.fsync(file.fileno())
+                _fsync_dir(f"/proc/self/fd/{parent}")
+            return document
 
 
 def kms_registry_files(registry):
+    # Registry writers sync file contents before renaming. Retry the directory sync before accepting visible entries.
+    _fsync_dir(registry)
     return {path.name: read_dkek_json(path) for path in registry.glob("*.json")}
 
 
@@ -2061,6 +2074,7 @@ def kms_signing_root(state_dir):
 
 
 def kms_live_state(state_dir, root):
+    _fsync_dir(state_dir)
     lines = read_signing_state(state_dir, root)
     card_lines_of(lines, root)
     return lines
@@ -2550,8 +2564,6 @@ def bound_kms_pin(store, chain, registry, *, allow_unenrolled=False):
     else:
         require(allow_unenrolled and card_registry_fingerprint(record) is None,
                 "post-genesis KMS recovery needs --kms-dkek-registry for the pinned fingerprint")
-    # A pointer left visible by an interrupted publication must be durable before recovery proceeds.
-    _fsync_dir(store.directory)
     return card_pin_tuple(record)
 
 
@@ -2730,6 +2742,7 @@ def main(argv=None):
                         pin = bound_kms_pin(store, args.chain, args.kms_dkek_registry, allow_unenrolled=True)
                     else:
                         require(not args.chain, "adopt the independently current chain before opening post-genesis KMS state")
+                    _fsync_dir(args.state_dir)
                     sessions, newest = state_open(args.state_dir, args.sealed, args.session, args.compare, pin,
                                                   allow_rebuilt_pin=True)
                 print("SESSION %d opened (the disc's state was session %d%s)" % (sessions, sessions - 1, ", matching the chain's pin" if pin else ""))
@@ -2812,8 +2825,6 @@ def main(argv=None):
                         require(not after_genesis(kms_live_state(state, root)),
                                 "adopt the independently current chain before signing a post-genesis KMS card record")
                     fingerprint = kms_registry_digest(kms_registry_files(registry))
-                    # A matching journal may describe a visible rename whose directory sync failed.
-                    _fsync_dir(registry)
                     if pending is not None:
                         require(fingerprint == head["target"], "registry differs from the publication intent")
                         check_place(args.out)

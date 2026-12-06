@@ -34,12 +34,14 @@ def manifest_digest(manifest):
     return hashlib.sha256(json.dumps(manifest, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()).hexdigest()
 
 
-def read_bytes(path, limit=MAX_CHAIN):
+def read_bytes(path, limit=MAX_CHAIN, *, sync_file=False):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as file:
         if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
             raise ValueError("publication input must be a regular file")
         data = file.read(limit + 1)
+        if sync_file:
+            os.fsync(file.fileno())
     if len(data) > limit:
         raise ValueError("oversized publication input")
     return data
@@ -70,7 +72,8 @@ class PinStore:
             self.require(read_bytes(path) == data, "publication artifact already exists with different content")
             self.offline._fsync_dir(path.parent)
             return
-        descriptor, scratch = tempfile.mkstemp(dir=path.parent, prefix=".publish-")
+        prefix = self.pointer_scratch_prefix(value) if path == self.directory / HEAD else ".publish-"
+        descriptor, scratch = tempfile.mkstemp(dir=path.parent, prefix=prefix)
         try:
             with os.fdopen(descriptor, "wb") as file:
                 file.write(data)
@@ -85,7 +88,16 @@ class PinStore:
         self.offline._fsync_dir(path.parent)
         self.require(read_bytes(path) == data, "publication artifact failed readback")
 
+    def pointer_scratch_prefix(self, value):
+        return ".publish-current-" + hashlib.sha256(self.offline.canonical(value)).hexdigest() + "-"
+
     def head(self):
+        document = self.read_head()
+        # A previous invocation may have replaced the pointer without syncing its parent.
+        self.offline._fsync_dir(self.directory)
+        return document
+
+    def read_head(self):
         document = json.loads(read_bytes(self.directory / HEAD, 4096))
         if isinstance(document, dict):
             document.setdefault("previous_registry", "")
@@ -201,6 +213,7 @@ class PinStore:
         self.require(path.is_file(), "node admission readback is required before replacing custody copies")
         evidence = json.loads(read_bytes(path, 4096))
         self.check_admission(head, tip, evidence)
+        self.offline._fsync_dir(path.parent)
 
     def current(self, head, *, chain_path=None, allow_pending=False):
         self.require(not head["pending"] or allow_pending, "a pin advance is pending; verify or complete the staged successor")
@@ -230,7 +243,8 @@ class PinStore:
         self.require_persistent()
         pointer = self.directory / HEAD
         has_pointer = os.path.lexists(pointer)
-        head = self.empty_head() if first and not has_pointer else self.head()
+        # Same-tip adoption verifies the supplied evidence before syncing the existing pointer.
+        head = self.empty_head() if first and not has_pointer else self.read_head()
         self.require(not head["pending"], "finish the staged pin advance before adopting another chain")
         chain, tip = self.verify_chain(chain_path)
         digest = manifest_digest(tip)
@@ -257,16 +271,30 @@ class PinStore:
             # An earlier invocation can have replaced the pointer without syncing its directory.
             self.offline._fsync_dir(pointer.parent)
             return tip
+        if has_pointer:
+            self.offline._fsync_dir(pointer.parent)
+        successor = dict(head, epoch=tip["epoch"], digest=digest, bundle=bundle.name)
+        abandoned = set()
         if first:
-            self.require(all(path == bundle for path in self.directory.iterdir()),
-                         "initialize only an empty publication directory or retry its exact staged first pin")
+            entries = set(self.directory.iterdir())
+            abandoned = entries - {bundle}
+            prefix = self.pointer_scratch_prefix(successor)
+            self.require(not abandoned or (bundle in entries and all(
+                re.fullmatch(re.escape(prefix) + r"[a-z0-9_]{8}", path.name) for path in abandoned)),
+                "initialize only an empty publication directory or retry its exact staged first pin")
+            for path in abandoned:
+                status = path.lstat()
+                self.require(stat.S_ISREG(status.st_mode) and stat.S_IMODE(status.st_mode) == 0o600
+                             and status.st_uid == os.geteuid() and status.st_nlink == 1,
+                             "unsafe abandoned first-pin scratch file")
         bundle.mkdir(mode=0o700, exist_ok=True)
         self.offline._state_dir_info(bundle)
         self.store(bundle / CHAIN, chain)
         self.store(bundle / CARD, document)
         self.snapshot_registry(bundle, files)
-        successor = dict(head, epoch=tip["epoch"], digest=digest, bundle=bundle.name)
         self.current(successor)
+        for path in abandoned:
+            path.unlink()
         self.store(pointer, successor, replace=True)
         return tip
 
@@ -374,11 +402,16 @@ class PinStore:
         candidate = json.loads(read_bytes(bundle / PROPOSAL, 1 << 20))
         self.require(candidate == self.candidate(tip, record, candidate["issued_at"]),
                      "staged proposal changes more than the card pin")
+        self.offline._fsync_dir(bundle)
         return bundle, base, tip, candidate
 
     def publish(self, head, *, check_only=False):
+        if not check_only and not head["pending"] and head["bundle"].startswith("advance-"):
+            # Retrying after a failed current-pointer sync can see the published successor already current.
+            self.current(head)
+            return head
         bundle, base, _, candidate = self.staged(head)
-        signed = json.loads(read_bytes(bundle / ENVELOPE, 1 << 20))
+        signed = json.loads(read_bytes(bundle / ENVELOPE, 1 << 20, sync_file=True))
         self.require(isinstance(signed, dict) and signed.get("manifest") == candidate,
                      "signed successor does not contain the exact staged proposal")
         path = bundle / CHAIN
@@ -390,7 +423,7 @@ class PinStore:
         # A hard stop can leave a strict prefix of the pinned signer's chain-out.
         # Preserve unexpected content, and authenticate the successor independently of this file.
         try:
-            existing = read_bytes(path)
+            existing = read_bytes(path, sync_file=True)
         except FileNotFoundError:
             existing = None
         representations = (json.dumps(appended, sort_keys=True).encode() + b"\n", canonical + b"\n")
