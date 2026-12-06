@@ -1352,11 +1352,35 @@ if [ "$*" = "-4 route show default" ]; then printf 'default dev test0\\n'; fi
         head2 = json.loads(head_path.read_bytes())
         node = candidate["nodes"][0]["node_id"]
 
-        def confirm_admission(epoch, digest, *, node_id=node, verdict="ADMITTED", refusal=None):
-            typed = f"{verdict} {node_id} {epoch} {digest}".encode("ascii")
-            return self.offline_command([*pin, "confirm-admission"], refusal=refusal,
+        node_capture = self.root / "test-node-admission.json"
+
+        def confirm_admission(epoch, digest, *, node_id=node, verdict="ADMITTED", serve_until=125_000,
+                              observed_sha=None, refusal=None):
+            document = {"schema": "regalia.admission/v4", "node_id": node_id, "session_id": "ab" * 32,
+                        "boot_id": "01234567-89ab-4cde-8012-3456789abcde", "epoch": epoch,
+                        "manifest_digest": digest, "hsm_serials": "", "lease_issued_at": "2026-10-04T10:00:00Z",
+                        "requested_boottime_ms": 95_000, "cluster_id": "cd" * 8, "state_epoch": 1,
+                        "state_revision": 1, "session_key": "ef" * 32, "serve_until_boottime_ms": serve_until,
+                        "mode": "single", "reason": ""}
+            raw = json.dumps(document).encode() + b"\n"
+            node_capture.write_bytes(raw)
+            digest_on_node = observed_sha or hashlib.sha256(raw).hexdigest()
+            typed = f"{verdict} {node_id} {epoch} {digest} {digest_on_node} 100000".encode("ascii")
+            return self.offline_command([*pin, "confirm-admission", "--node-admission", node_capture], refusal=refusal,
                                         confirmation=(b"Type ADMITTED", lambda _: typed))
 
+        # The published tuple is available even while this node is unadmitted.
+        tuple_only = f"ADMITTED {node} {head2['epoch']} {head2['digest']}".encode("ascii")
+        self.offline_command([*pin, "confirm-admission"], refusal="--node-admission",
+                             confirmation=(b"Type ADMITTED", lambda _: tuple_only))
+        receipt2 = self.pin_dir / head2["bundle"] / "admission-readback.json"
+        self.assertFalse(receipt2.exists())
+        confirm_admission(head2["epoch"], head2["digest"], serve_until=0, refusal="node was not admitted")
+        self.assertFalse(receipt2.exists())
+        confirm_admission(head2["epoch"], head2["digest"], serve_until=100_000, refusal="node was not admitted")
+        self.assertFalse(receipt2.exists())
+        confirm_admission(head2["epoch"], head2["digest"], observed_sha="01" * 32, refusal="node admission file digest")
+        self.assertFalse(receipt2.exists())
         confirm_admission(head2["epoch"], head2["digest"], verdict="REFUSED", refusal="readback must report ADMITTED")
         confirm_admission(1, first_digest, refusal="does not match the current epoch and digest")
         confirm_admission(head2["epoch"], "0" * 64, refusal="does not match the current epoch and digest")
@@ -1384,7 +1408,11 @@ if [ "$*" = "-4 route show default" ]; then printf 'default dev test0\\n'; fi
         chain3 = json.loads(correction_chain.read_bytes())
         self.assertEqual(chain3[:-1], chain2)
         self.assertEqual(chain3[-1]["manifest"]["prev_digest"], head2["digest"])
+        receipt3 = correction / "admission-readback.json"
+        self.kms.write_json(receipt3, {"node_id": node, "epoch": head3["epoch"], "manifest_digest": head3["digest"]})
+        verify(self.registry, correction_card, correction_chain, refusal="live node admission file digest")
         confirm_admission(head3["epoch"], head3["digest"])
+        self.assertEqual(json.loads(receipt3.read_bytes())["admission_sha256"], hashlib.sha256(node_capture.read_bytes()).hexdigest())
         verify(self.registry, correction_card, correction_chain)
         new_copy = self.root / "first-replaced-custody-copy"
         shutil.copytree(correction / "registry", new_copy)
