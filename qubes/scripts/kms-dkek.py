@@ -488,7 +488,7 @@ def write_share(path, doc):
     sync_directory(path.parent)
 
 
-def backup(args, record):
+def backup(args, record, *, record_intent=None):
     stage = staged_shares(args, record)
     require(stage.is_file(), "no RAM staging; if no custody quorum survives, retire the unbacked token")
     shares = read_staging(stage, record)
@@ -499,9 +499,9 @@ def backup(args, record):
         for path, doc in zip(destinations, documents):
             if path.exists() or path.is_symlink():
                 require(read_json(path, private=True) == doc, "custody destination already contains a different share")
+        if record_intent is not None:
+            record_intent()
         verify_handwritten_forms(record, shares)
-        if getattr(args, "pin_store", None):
-            args.pin_store.begin(args.pin_store.head(), registry_digest(args.registry))
         for path, doc in zip(destinations, documents):
             if not path.exists():
                 write_share(path, doc)
@@ -712,7 +712,10 @@ def main(argv=None):
                 require(args.device in records, "device has no verified activation in the fleet registry")
                 record = records[args.device]
                 if args.step == "backup":
-                    backup(args, record)
+                    def record_intent():
+                        args.pin_store.begin(args.pin_store.head(), registry_digest(args.registry))
+
+                    backup(args, record, record_intent=record_intent)
                 else:
                     restore(args, record, seen)
     except offline.Refused as error:

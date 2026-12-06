@@ -307,8 +307,9 @@ Sheet-only rebuild and no-chain open are refused after genesis.
    reservation can leave a private RAM journal. It cannot authorize backup or import.
 
 2. **Back up.** Use an owner-only directory (0700) on each approved offline custody volume.
-   Pass one directory per backing filesystem in the existing custodian order. Use the offline
-   terminal to copy the device ID, prime, share ID and value onto each holder's blank
+   Pass one directory per backing filesystem in the existing custodian order. The tool records
+   the required publication intent before displaying the first share. Use the offline terminal
+   to copy the device ID, prime, share ID and value onto each holder's blank
    handwritten form. Type each line back from the form with echo off when prompted.
    Prepare the blank forms and keep the screen private. Each custody filesystem receives
    that holder's owner-only plaintext `<device-id>.dkek-share` file as well.
