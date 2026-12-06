@@ -822,7 +822,7 @@ if [ "$*" = "-4 route show default" ]; then printf 'default dev test0\\n'; fi
         before = self.snapshot()
         command = ["mint", "--resume", "--device", DEVICE_A, "--registry", str(self.registry),
                    "--state-dir", str(self.state), "--pin-dir", str(self.pin_dir), "--work", str(self.work),
-                   "--reader", "0", "--serial", "TESTA"]
+                   "--reader", "0", "--serial", "TESTA", "--threshold", "4", "--shares", "6"]
         old_umask = os.umask(0o077)
         try:
             with (patch.dict(os.environ, self.env_for("TESTA", TEST_CARD_CONTACT=str(self.contacts))),
@@ -1721,7 +1721,7 @@ if [ "$*" = "-4 route show default" ]; then printf 'default dev test0\\n'; fi
             options = ["--serial", "TESTC", "--disposition", "quarantine"]
             with patch.object(self, "state", earlier_state):
                 before = self.snapshot()
-                self.ceremony("reconcile", DEVICE_B, options, chain_tools=tools, **self.production_env,
+                self.ceremony("reconcile", DEVICE_B, options, chain_tools=tools, TEST_CARD_CONTACT=str(self.contacts),
                               refusal="live signing state does not match the current pinned card record")
                 self.assertEqual(self.snapshot(), before)
             with patch.object(self, "state", state):
