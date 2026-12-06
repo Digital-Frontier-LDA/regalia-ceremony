@@ -15,7 +15,7 @@ import subprocess
 import sys
 import tempfile
 import warnings
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -157,30 +157,81 @@ def require_pending(status):
 
 
 def require_kcv(status, record):
-    kcv = status_kcv(status)
-    require(kcv, "token returned an all-zero, missing or unusable DKEK KCV; activation is unverified")
+    check_kcv(status_kcv(status), record)
+
+
+def check_kcv(kcv, record):
+    require(hex_string(kcv, 16) and kcv != "0" * 16,
+            "token returned an all-zero, missing or unusable DKEK KCV; activation is unverified")
     require(kcv == record["domain"][:16], "token reported a different DKEK KCV; activation is unverified")
 
 
-def import_domain(args, record, shares, *, resume=False):
-    assert_token(args.reader, args.serial)
-    status = sc(args.reader)
-    if resume and "key check value" in status.lower():
-        require_kcv(status, record)
-        return
-    require_pending(status)
-    prime = record["prime"]
-    # OpenSC prints the ID in decimal and reads it as hex. The value requires whole bytes.
-    lines = [prime]
-    for index, value in shares[:record["threshold"]]:
-        lines.extend(("", format(index, "x"), format(value, "016x")))
-    with tempfile.TemporaryDirectory(dir="/dev/shm") as scratch:
-        blob_path = Path(scratch) / "dkek.pbe"
-        blob_path.write_bytes(bytes.fromhex(record["blob"]))
-        sc(args.reader, "--import-dkek-share", str(blob_path),
-           "--pwd-shares-total", str(record["threshold"]), data=("\n".join(lines) + "\n").encode())
-    assert_token(args.reader, args.serial)
-    require_kcv(sc(args.reader), record)
+@contextmanager
+def checked_connection(reader):
+    try:
+        from smartcard.Exceptions import SmartcardException
+        from smartcard.System import readers
+        from smartcard.scard import SCARD_SHARE_EXCLUSIVE
+    except ImportError:
+        raise offline.Refused("bound KMS imports require python3-pyscard") from None
+    try:
+        devices = readers()
+        require(reader < len(devices), "the selected PC/SC reader is unavailable")
+        connection = devices[reader].createConnection()
+        connection.connect(mode=SCARD_SHARE_EXCLUSIVE)
+        try:
+            yield connection
+        finally:
+            connection.disconnect()
+    except SmartcardException:
+        raise offline.Refused("OpenSC operation failed: checked card connection was lost or unavailable") from None
+
+
+def card_apdu(connection, command, statuses=(0x9000,)):
+    data, high, low = connection.transmit(list(command))
+    require((high << 8 | low) in statuses, "checked card connection refused a SmartCard-HSM command")
+    return bytes(data)
+
+
+def check_connected_serial(connection, serial):
+    # OpenSC derives the token serial from the first device certificate's CHR without its five-character suffix.
+    cvc = load_sibling("dkek_device_cvc", "hsm-key-attestation-verify.py")
+    raw = bytearray()
+    for offset in range(0, 8192, 128):
+        chunk = card_apdu(connection, b"\x00\xb1\x2f\x02\x04\x54\x02" + offset.to_bytes(2, "big") + b"\x80",
+                          (0x9000, 0x6282))
+        raw.extend(chunk)
+        if len(chunk) < 128:
+            break
+    try:
+        tag, certificate, _ = cvc.tlv(bytes(raw))
+        require(tag == 0x7F21, "the checked card has no usable device certificate")
+        body = cvc.field(cvc.children(certificate), 0x7F4E)
+        chr_ = cvc.field(cvc.children(body), 0x5F20)
+    except (ValueError, IndexError):
+        raise offline.Refused("the checked card has no usable device certificate") from None
+    require(len(chr_) >= 8 and chr_[:-5] == serial.encode("ascii"), "reader does not identify the expected token")
+
+
+def import_domain(args, record, material, *, resume=False):
+    # Status and IMPORT DKEK travel on the same exclusive PC/SC handle. A removal invalidates
+    # that handle, and this path never reconnects or selects a reader again before the write.
+    aid = bytes.fromhex("E82B0601040181C31F0201")
+    manage_dkek = b"\x80\x52\x00\x00"
+    with checked_connection(args.reader) as connection:
+        _, high, low = connection.transmit(list(b"\x00\xa4\x04\x0c\x0b" + aid))
+        if (high, low) != (0x90, 0):
+            card_apdu(connection, b"\x00\xa4\x04\x00\x0b" + aid + b"\x00")
+        check_connected_serial(connection, args.serial)
+        status = card_apdu(connection, manage_dkek + b"\x00")
+        require(len(status) == 10, "unexpected DKEK status from the checked card connection")
+        if not (resume and status[:2] == b"\x01\x00"):
+            require(status[:2] == b"\x01\x01", "target already holds a DKEK domain or is not prepared for exactly one pending share")
+            card_apdu(connection, manage_dkek + b"\x20" + material + b"\x00")
+            check_connected_serial(connection, args.serial)
+            status = card_apdu(connection, manage_dkek + b"\x00")
+        require(len(status) == 10 and status[:2] == b"\x01\x00", "token has not activated the reserved DKEK domain")
+        check_kcv(status[2:].hex(), record)
 
 
 def share_document(record, share):
@@ -211,8 +262,12 @@ def reconstruct(record, shares):
 
 
 def domain_of(blob, password):
+    return hashlib.sha256(decrypt_domain(blob, password)).hexdigest()
+
+
+def decrypt_domain(blob, password):
     try:
-        return hashlib.sha256(opensc.decrypt_share(blob, password)).hexdigest()
+        return opensc.decrypt_share(blob, password)
     except ValueError:
         raise offline.Refused("shares did not decrypt the DKEK; check the copies or mint again before deployment") from None
 
@@ -298,6 +353,7 @@ def require_current_registry(args, *, expected, previous):
                 "live registry journal does not match the independent publication intent")
     else:
         if digest == update["fingerprint"]:
+            sync_directory(args.registry)
             return
         require(not signed and digest == update["previous"] and intent.is_file(),
                 "registry differs from the trusted signing state's latest registry update")
@@ -333,10 +389,11 @@ def generate(args, token, seen):
     password = verify_quorums(record, shares)
     require(len(password) == 8,
             "OpenSC dropped a leading-zero password byte; mint a fresh set before activation")
-    record["domain"] = domain_of(blob, password)
+    material = decrypt_domain(blob, password)
+    record["domain"] = hashlib.sha256(material).hexdigest()
     require(record["domain"][:16] not in seen["domain"], "shared DKEK domain or colliding KCV")
     require(record["domain"][:16] != "0" * 16, "minted domain has an unusable KCV")
-    return record, shares
+    return record, shares, material
 
 
 def mint(args, records, pending, seen):
@@ -350,18 +407,19 @@ def mint(args, records, pending, seen):
         stage = staged_shares(args, record)
         require(stage.is_file(), "mint staging is unavailable; retire or quarantine the reserved token")
         shares = read_staging(stage, record)
-        require(domain_of(bytes.fromhex(record["blob"]), verify_quorums(record, shares)) == record["domain"],
+        material = decrypt_domain(bytes.fromhex(record["blob"]), verify_quorums(record, shares))
+        require(hashlib.sha256(material).hexdigest() == record["domain"],
                 "mint staging does not reproduce the reserved domain")
     else:
         require((args.threshold, args.shares) == (4, 6), "new KMS DKEK sets must be 4-of-6")
         require(record is None, "device has a pending mint; resume or reconcile its reserved token")
         require(token not in seen["token"], "token is already assigned, reserved or retired")
-        record, shares = generate(args, token, seen)
+        record, shares, material = generate(args, token, seen)
         # The private RAM journal can be orphaned before reservation. It cannot reach
         # backup or the card. The durable reservation comes before any token import.
         write_json(staged_shares(args, record), [share_document(record, share) for share in shares], replace=True)
         commit_record(args, reservation, record)
-    import_domain(args, record, shares, resume=args.resume)
+    import_domain(args, record, material, resume=args.resume)
     commit_record(args, active_record(args), record, source=reservation)
     print("Minted and verified one token domain. Complete its custody backup before use.")
 
@@ -494,6 +552,18 @@ def write_share(path, doc):
     sync_directory(path.parent)
 
 
+def sync_existing_share(path, doc):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as file:
+        status = os.fstat(file.fileno())
+        require(stat.S_ISREG(status.st_mode) and status.st_uid == os.geteuid()
+                and stat.S_IMODE(status.st_mode) == 0o600,
+                "custody file must have effective mode 0600 and be owned by this user")
+        require(json.loads(file.read(16_385)) == doc, "custody destination already contains a different share")
+        os.fsync(file.fileno())
+    sync_directory(path.parent)
+
+
 def backup(args, record, *, record_intent=None):
     stage = staged_shares(args, record)
     require(stage.is_file(), "no RAM staging; if no custody quorum survives, retire the unbacked token")
@@ -509,7 +579,9 @@ def backup(args, record, *, record_intent=None):
             record_intent()
         verify_handwritten_forms(record, shares)
         for path, doc in zip(destinations, documents):
-            if not path.exists():
+            if path.exists():
+                sync_existing_share(path, doc)
+            else:
                 write_share(path, doc)
         readback = [read_json(path, private=True) for path in destinations]
     require(readback == documents, "custody media readback differs from the minted shares")
@@ -541,13 +613,14 @@ def restore(args, record, seen):
         require(len(args.share) == record["threshold"], f'exactly {record["threshold"]} distinct shares are required')
         documents = [read_json(path) for path in args.share]
     shares = collect(record, documents)
-    require(domain_of(bytes.fromhex(record["blob"]), reconstruct(record, shares)) == record["domain"],
+    material = decrypt_domain(bytes.fromhex(record["blob"]), reconstruct(record, shares))
+    require(hashlib.sha256(material).hexdigest() == record["domain"],
             "foreign or altered DKEK domain")
     if not resume:
         assert_token(args.reader, args.serial)
         require_pending(sc(args.reader))
         commit_record(args, active_record(args), dict(record, replacement=target), replace=True)
-    import_domain(args, record, shares, resume=resume)
+    import_domain(args, record, material, resume=resume)
     finish_restore(args, record, target)
 
 
@@ -684,14 +757,14 @@ def main(argv=None):
                 lines = offline.kms_live_state(args.state_dir, root)
                 if head["epoch"]:
                     _, _, pinned = args.pin_store.current(head, allow_pending=True)
+                    require(offline.effective_card_pin(lines, root, offline.card_pin_tuple(pinned)),
+                            "live signing state does not match the current pinned card record")
                     if head["pending"]:
                         pending = args.pin_store.pending_bundle(head)
                         require(not (pending / "manifest-proposal.json").exists() and not any(pending.glob("card-envelope-*.json")),
                                 "the registry successor is staged; finish publication before another custody operation")
                     else:
                         args.pin_store.check_registry(offline.kms_registry_files(args.registry), pinned)
-                        require(offline.effective_card_pin(lines, root, offline.card_pin_tuple(pinned)),
-                                "live signing state does not match the current pinned card record")
                 else:
                     require(not offline.after_genesis(lines),
                             "adopt the independently current chain before using a post-genesis registry")

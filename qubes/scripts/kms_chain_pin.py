@@ -68,6 +68,7 @@ class PinStore:
         data = self.offline.canonical(value) + b"\n"
         if not replace and os.path.lexists(path):
             self.require(read_bytes(path) == data, "publication artifact already exists with different content")
+            self.offline._fsync_dir(path.parent)
             return
         descriptor, scratch = tempfile.mkstemp(dir=path.parent, prefix=".publish-")
         try:

@@ -1475,8 +1475,13 @@ class StateDir(Case):
     def test_the_sheet_lines(self):
         import contextlib, io
         out = io.StringIO()
+        pin_dir = self.path("pin")
+        os.mkdir(pin_dir, 0o700)
+        with ok.locked_kms_pin_store(pin_dir, self.root) as pin:
+            pin.init()
         with contextlib.redirect_stdout(out):
-            self.assertEqual(ok.main(["state-open", "--state-dir", self.state, "--sealed", self.sealed, "--session", "0"]), 0)
+            self.assertEqual(ok.main(["state-open", "--state-dir", self.state, "--sealed", self.sealed, "--session", "0",
+                                      "--pin-dir", pin_dir]), 0)
         text = out.getvalue()
         self.assertIn("SESSION 1 opened (the disc's state was session 0)", text)
         self.assertIn("Do NOT write session 1 on the sheet yet: only after the archive's readback (ceremony.sh step w)", text)

@@ -2638,7 +2638,7 @@ def main(argv=None):
     so.add_argument("--session", type=int, required=True, help="the sheet's newest session count, typed")
     so.add_argument("--compare", action="append", default=[], help="another disc's state directory: a fork or a newer one is refused")
     so.add_argument("--chain", help="after genesis: the chain (from any node); its card_record pin is computed by regalia-kms's verifier")
-    so.add_argument("--pin-dir", type=Path, help="independent trusted KMS publication directory")
+    so.add_argument("--pin-dir", required=True, type=Path, help="independent trusted KMS publication directory")
     so.add_argument("--kms-dkek-registry", type=Path, help="registry copy to compare with the current chain pin")
     so.add_argument("--tool-root", help="with --chain: the image's regalia-kms tree")
     so.add_argument("--tool-digest", help="with --chain: that tree's digest, from the image's build evidence")
@@ -2713,22 +2713,14 @@ def main(argv=None):
                 root = sealed_root(args.sealed)
                 with ExitStack() as stack:
                     pin = None
-                    if args.pin_dir:
-                        store = stack.enter_context(locked_kms_pin_store(args.pin_dir, root, args.tool_root, args.tool_digest,
-                                                                        separate_from=(args.kms_dkek_registry, args.state_dir)))
-                        if store.head()["epoch"]:
-                            pin = bound_kms_pin(store, args.chain, args.kms_dkek_registry)
-                        else:
-                            require(not args.chain, "adopt the independently current chain before opening post-genesis KMS state")
+                    store = stack.enter_context(locked_kms_pin_store(args.pin_dir, root, args.tool_root, args.tool_digest,
+                                                                    separate_from=(args.kms_dkek_registry, args.state_dir)))
+                    if store.head()["epoch"]:
+                        pin = bound_kms_pin(store, args.chain, args.kms_dkek_registry)
                     else:
-                        lines = kms_live_state(args.state_dir, root)
-                        update, _ = latest_kms_registry_update(lines, root)
-                        require(not (update or args.kms_dkek_registry), "KMS signing state needs the independent trusted --pin-dir")
-                        if args.chain:
-                            require(args.tool_root and args.tool_digest, "--chain takes --tool-root and --tool-digest")
-                            pin = chain_pin(args.chain, root, args.tool_root, args.tool_digest)
+                        require(not args.chain, "adopt the independently current chain before opening post-genesis KMS state")
                     sessions, newest = state_open(args.state_dir, args.sealed, args.session, args.compare, pin,
-                                                  allow_rebuilt_pin=bool(args.pin_dir))
+                                                  allow_rebuilt_pin=True)
                 print("SESSION %d opened (the disc's state was session %d%s)" % (sessions, sessions - 1, ", matching the chain's pin" if pin else ""))
                 print("Do NOT write session %d on the sheet yet: only after the archive's readback (ceremony.sh step w)" % sessions)
             elif args.command == "state-burned":
@@ -2813,6 +2805,8 @@ def main(argv=None):
                         require(not after_genesis(kms_live_state(state, root)),
                                 "adopt the independently current chain before signing a post-genesis KMS card record")
                     fingerprint = kms_registry_digest(kms_registry_files(registry))
+                    # A matching journal may describe a visible rename whose directory sync failed.
+                    _fsync_dir(registry)
                     if pending is not None:
                         require(fingerprint == head["target"], "registry differs from the publication intent")
                 record, path, recovered = card_record(args.sealed, args.cards, args.release_import, state, args.out,

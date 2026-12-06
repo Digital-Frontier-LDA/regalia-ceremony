@@ -105,8 +105,13 @@ class KmsDkek(unittest.TestCase):
         self.env = dict(os.environ, CEREMONY_SIMULATE="1", CEREMONY_ALLOW_SWAP="1",
                         CEREMONY_THRESHOLD="4", CEREMONY_SHARES="6", EMU_SCHSM_OPENSC_PBE="1",
                         EMU_SCHSM_REAL="0", EMU_SCHSM_PWD_LEADING_BYTE="nonzero",
+                        TEST_PYTHON=sys.executable, TEST_CARD_DRIVER=str(Path(__file__).with_name("kms_dkek_test_card.py")),
                         TEST_HSM_MODEL=str(MODEL), TEST_CALLS=str(self.calls), PATH=f"{self.bin}:{os.environ['PATH']}")
         self.production_env = {"CEREMONY_SIMULATE": "", "TEST_CARD_CONTACT": str(self.contacts)}
+        self.script("python3", """
+if [ "$1" = -Es ] && [ "${2##*/}" = kms-dkek.py ]; then exec "$TEST_PYTHON" -Es "$TEST_CARD_DRIVER" "$@"; fi
+exec "$TEST_PYTHON" "$@"
+""")
         self.script("opensc-tool", """
 if [ -n "${TEST_CARD_CONTACT:-}" ]; then printf 'opensc-tool\\n' >> "$TEST_CARD_CONTACT"; fi
 printf '0  Yes  SmartCard-HSM TEST reader\\n'
@@ -129,6 +134,7 @@ case "${3:-}" in
         fi
         ;;
     --import-dkek-share)
+        if [ -n "${TEST_CARD_SWAP:-}" ]; then export EMU_SCHSM_STATE="${EMU_SCHSM_STATE%/*}/$TEST_CARD_SWAP"; fi
         printf 'import\\n' >> "$TEST_CALLS"
         if [ "${TEST_IMPORT:-}" = before ]; then exit 1; fi
         if [ "${TEST_IMPORT:-}" = after ]; then "$TEST_HSM_MODEL" "$@"; exit 1; fi
@@ -773,6 +779,101 @@ if [ "$*" = "-4 route show default" ]; then printf 'default dev test0\\n'; fi
         self.assertEqual({key: value for key, value in after.items() if not key.startswith("registry/")},
                          {key: value for key, value in before.items() if not key.startswith("registry/")})
 
+    def test_import_card_swap_preserves_mint_and_restore_reservations(self):
+        self.prepare("TESTA")
+        self.prepare("TESTB")
+        self.prepare("TESTC")
+        cards = {key: value for key, value in self.snapshot().items() if key.startswith(TEST_TOKENS)}
+        self.mint(TEST_REPLAY=self.replay(self.blob), TEST_CARD_SWAP="TESTB", refusal="checked card connection")
+        reserved = self.registry / f"{DEVICE_A}.mint.json"
+        record = self.kms.read_json(reserved)
+        self.assertEqual(record["token"], self.kms.serial_digest("TESTA"))
+        self.assertFalse((self.registry / f"{DEVICE_A}.json").exists())
+        self.assertEqual({key: value for key, value in self.snapshot().items() if key.startswith(TEST_TOKENS)}, cards)
+        self.mint(resume=True)
+        cards = {key: value for key, value in self.snapshot().items() if key.startswith(TEST_TOKENS)}
+        self.restore(self.share_files(record)[:4], TEST_CARD_SWAP="TESTC", refusal="checked card connection")
+        active = self.kms.read_json(self.registry / f"{DEVICE_A}.json")
+        self.assertEqual(active, dict(record, replacement=self.kms.serial_digest("TESTB")))
+        self.assertEqual({key: value for key, value in self.snapshot().items() if key.startswith(TEST_TOKENS)}, cards)
+
+    def test_visible_registry_rename_requires_sync_before_retry_or_signing(self):
+        record = self.setup_record(pending_mint=True)
+        source = self.registry / f"{DEVICE_A}.mint.json"
+        retired = self.registry / f'{DEVICE_A}.{record["domain"][:16]}.retired.json'
+        args = Namespace(registry=self.registry, state_dir=self.state)
+        material = self.signing_material()
+        fsync_dir = self.kms.sync_directory
+
+        def fail_after_rename(path):
+            if retired.is_file() and Path(path).resolve() == self.registry:
+                raise OSError("registry directory sync interrupted")
+            fsync_dir(path)
+
+        with patch.object(self.kms, "sync_directory", side_effect=fail_after_rename):
+            with self.assertRaisesRegex(OSError, "registry directory sync interrupted"):
+                self.kms.commit_record(args, retired, record, source=source)
+        self.assertTrue(retired.is_file())
+        self.assertFalse(source.exists())
+        self.assertTrue((self.registry / self.kms.REGISTRY_UPDATE).exists())
+        before = self.snapshot()
+        command = ["mint", "--resume", "--device", DEVICE_A, "--registry", str(self.registry),
+                   "--state-dir", str(self.state), "--pin-dir", str(self.pin_dir), "--work", str(self.work),
+                   "--reader", "0", "--serial", "TESTA"]
+        old_umask = os.umask(0o077)
+        try:
+            with (patch.dict(os.environ, self.env_for("TESTA", TEST_CARD_CONTACT=str(self.contacts))),
+                  patch.object(self.kms, "sync_directory", side_effect=fail_after_rename), redirect_stderr(io.StringIO()) as shown):
+                self.assertEqual(self.kms.main(command), 1)
+                self.assertIn("unavailable input, storage or card tool", shown.getvalue())
+        finally:
+            os.umask(old_umask)
+        with patch.object(self.kms.offline, "_fsync_dir", side_effect=fail_after_rename):
+            self.sign_registry(material, self.registry, refusal="registry directory sync interrupted")
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(list(Path(material[3]).iterdir()), [])
+        self.assertFalse(self.contacts.exists())
+        card = self.sign_registry(material, self.registry)
+        self.verify_copy(self.registry, card)
+
+    def test_existing_share_is_synced_before_backup_receipt(self):
+        record = self.setup_record()
+        stage = self.stage(record)
+        target = self.media[0] / f"{DEVICE_A}.dkek-share"
+        self.kms.write_json(target, self.kms.share_document(record, fixture_shares()[0]))
+        original_fsync = os.fsync
+        for failing in (target, target.parent):
+            def refuse_sync(fd):
+                if Path(os.readlink(f"/proc/self/fd/{fd}")) == failing:
+                    raise OSError("custody sync interrupted")
+                original_fsync(fd)
+
+            with (self.subTest(failing=failing.name), self.fake_volumes(),
+                  patch.object(os, "fsync", side_effect=refuse_sync),
+                  self.assertRaisesRegex(OSError, "custody sync interrupted")):
+                self.kms.backup(self.backup_args(), record)
+            self.assertTrue(stage.is_file())
+            self.assertEqual(self.kms.read_json(self.registry / f"{DEVICE_A}.json"), record)
+
+        synced = set()
+
+        def remember_sync(fd):
+            original_fsync(fd)
+            synced.add(Path(os.readlink(f"/proc/self/fd/{fd}")))
+
+        real_commit = self.kms.commit_record
+
+        def commit(*args, **kwargs):
+            self.assertTrue({target, target.parent} <= synced)
+            self.assertTrue(stage.is_file())
+            return real_commit(*args, **kwargs)
+
+        with (self.fake_volumes(), patch.object(os, "fsync", side_effect=remember_sync),
+              patch.object(self.kms, "commit_record", side_effect=commit)):
+            self.kms.backup(self.backup_args(), record)
+        self.assertFalse(stage.exists())
+        self.assertTrue(self.kms.read_json(self.registry / f"{DEVICE_A}.json")["backed_up"])
+
     def test_zero_kcv_blocks_publication_and_backup(self):
         self.prepare("TESTA")
         self.mint(TEST_REPLAY=self.replay(self.blob), EMU_SCHSM_ZERO_KCV="1", refusal="all-zero")
@@ -1123,6 +1224,31 @@ if [ "$*" = "-4 route show default" ]; then printf 'default dev test0\\n'; fi
         pin = ["kms-pin", "--pin-dir", self.pin_dir, "--sealed", sealed, *tools]
         chain_command = ["adopt", "--chain", old_chain, "--card-record", old_card, "--registry", self.registry, "--expect-tip"]
         self.offline_command([*pin, *chain_command, "1:" + "0" * 64], refusal="independently supplied current tip")
+        with self.subTest("adopt retries the nested registry directory sync before advancing current"):
+            head = self.pin_dir / "current.json"
+            previous = head.read_bytes()
+            snapshot = self.pin_dir / f"adopt-1-{first_digest}" / "registry"
+            nested_record = snapshot / f"{DEVICE_A}.json"
+            argv = list(map(str, [*pin, *chain_command, f"1:{first_digest}"]))
+            fsync_dir = ok._fsync_dir
+
+            def refuse_nested(path):
+                if Path(path) == snapshot and nested_record.is_file():
+                    raise OSError("nested registry directory sync interrupted")
+                fsync_dir(path)
+
+            for _ in range(2):
+                with (patch.dict(os.environ, self.env), patch.object(ok, "_fsync_dir", side_effect=refuse_nested),
+                      redirect_stderr(io.StringIO()) as shown):
+                    self.assertEqual(ok.main(argv), 1)
+                    self.assertIn("nested registry directory sync interrupted", shown.getvalue())
+                self.assertEqual(head.read_bytes(), previous)
+                self.assertTrue(nested_record.is_file())
+            original = nested_record.read_bytes()
+            nested_record.write_bytes(b"{}\n")
+            self.offline_command([*pin, *chain_command, f"1:{first_digest}"], refusal="different content")
+            self.assertEqual(head.read_bytes(), previous)
+            nested_record.write_bytes(original)
         self.offline_command([*pin, *chain_command, f"1:{first_digest}"])
 
         def verify(copy, card, chain, refusal=None):
@@ -1328,6 +1454,31 @@ if [ "$*" = "-4 route show default" ]; then printf 'default dev test0\\n'; fi
             self.assertEqual(list(recovery.iterdir()), [])
             self.assertEqual(set(Path(out).iterdir()), old_outputs)
 
+            with self.subTest("archived pre-enrollment signing state cannot select legacy open"):
+                archive = self.root / "legacy-archive"
+                archive.mkdir(mode=0o700)
+                self.kms.write_json(archive / ok.SIGNING_STATE, {"schema": ok.SCHEMA_SIGNING_STATE, "root": self.root_key})
+                ok.append_card_record_line(archive, legacy)
+                legacy_manifest = dict(first, card_record={"sequence": legacy["sequence"], "digest": ok.card_record_digest(legacy)})
+                legacy_chain = self.root / "legacy-archived-chain.json"
+                self.kms.write_json(legacy_chain, [manifest_envelope(legacy_manifest)])
+                archive_log = archive / ok.SIGNING_RECORD
+                before_archive = archive_log.read_bytes()
+                command = ["state-open", "--sealed", sealed, "--state-dir", archive, "--session", "0", "--chain", legacy_chain, *tools]
+                self.offline_command(command, refusal="--pin-dir")
+                self.offline_command([*command, "--pin-dir", self.pin_dir], refusal="independently current tip")
+                guided = self.root / "guided-restored-state"
+                env = dict(self.env, CEREMONY_STATE_DIR=str(guided), STATE_FROM=str(archive), STATE_SESSION="0",
+                           STATE_COMPARE="", STATE_CHAIN=str(legacy_chain), STATE_TOOL_ROOT=tools[1], STATE_TOOL_DIGEST=tools[3],
+                           STATE_KMS_PIN_DIR=str(self.pin_dir), STATE_KMS_REGISTRY=str(self.registry))
+                result = subprocess.run(["bash", "-c", 'source "$1" >/dev/null 2>&1; trap - EXIT INT TERM; state_restore "$2"',
+                                         "--", SCRIPTS / "ceremony.sh", sealed], env=env, stdin=subprocess.DEVNULL,
+                                        capture_output=True, text=True, timeout=60, check=False)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("independently current tip", result.stderr)
+                self.assertFalse(guided.exists())
+                self.assertEqual(archive_log.read_bytes(), before_archive)
+
         fork = self.root / "same-epoch-chain.json"
         self.kms.write_json(fork, [manifest_envelope(first), manifest_envelope(dict(candidate, issued_at="2026-10-04T10:00:00Z"))])
         verify(self.registry, next_card, fork, refusal="independently current tip")
@@ -1351,6 +1502,8 @@ if [ "$*" = "-4 route show default" ]; then printf 'default dev test0\\n'; fi
         head_path = self.pin_dir / "current.json"
         head2 = json.loads(head_path.read_bytes())
         node = candidate["nodes"][0]["node_id"]
+        earlier_state = self.root / "same-registry-earlier-log"
+        shutil.copytree(self.state, earlier_state)
 
         node_capture = self.root / "test-node-admission.json"
 
@@ -1423,6 +1576,22 @@ if [ "$*" = "-4 route show default" ]; then printf 'default dev test0\\n'; fi
         print(f"KMS post-genesis finalization rehearsal: {time.monotonic() - started:.3f}s (synthetic admission readback)",
               flush=True)
         verify(preserved_copy, correction_card, correction_chain, refusal="verified pinned card fingerprint")
+        with self.subTest("pending custody rejects a superseded card pin with the same registry"):
+            self.offline_command([*pin, "intent"])
+            head = json.loads(head_path.read_bytes())
+            self.assertEqual(head["target"], self.kms.registry_digest(self.registry))
+            state = self.state
+            options = ["--serial", "TESTC", "--disposition", "quarantine"]
+            with patch.object(self, "state", earlier_state):
+                before = self.snapshot()
+                self.ceremony("reconcile", DEVICE_B, options, chain_tools=tools, **self.production_env,
+                              refusal="live signing state does not match the current pinned card record")
+                self.assertEqual(self.snapshot(), before)
+            with patch.object(self, "state", state):
+                self.ceremony("reconcile", DEVICE_B, options, chain_tools=tools,
+                              refusal="device has no entry in the registry")
+            self.assertFalse(self.contacts.exists())
+            self.assertEqual(json.loads(head_path.read_bytes()), head)
 
 
 if __name__ == "__main__":

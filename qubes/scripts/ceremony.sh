@@ -2683,12 +2683,12 @@ state_restore() {
     tool_root="$(state_ask "the image's regalia-kms tree" STATE_TOOL_ROOT)"
     tool_digest="$(state_ask "that tree's digest, from the image's build evidence" STATE_TOOL_DIGEST)"
     args+=(--chain "$chain" --tool-root "$tool_root" --tool-digest "$tool_digest")
+    registry="$(state_ask "the registry directory to check against the pinned card record (blank if unenrolled)" STATE_KMS_REGISTRY)"
+    [ -z "$registry" ] || args+=(--kms-dkek-registry "$registry")
   fi
-  if grep -q '"kind"[[:space:]]*:[[:space:]]*"kms-dkek-registry-update"' "$sd/signing-record.jsonl"; then
-    pin_dir="$(state_ask "the trusted kit's KMS publication directory" STATE_KMS_PIN_DIR)"
-    registry="$(state_ask "the registry directory to check against the pinned card record" STATE_KMS_REGISTRY)"
-    args+=(--pin-dir "$pin_dir" --kms-dkek-registry "$registry")
-  fi
+  pin_dir="$(state_ask "the trusted kit's KMS publication directory" STATE_KMS_PIN_DIR)"
+  [ -n "$pin_dir" ] || { err "the independent publication directory is required to open signing state"; rm -rf -- "$sd"; return 1; }
+  args+=(--pin-dir "$pin_dir")
   python3 -Es "$HERE/offline-keys.py" state-open --state-dir "$sd" --sealed "$sealed" --session "$typed" ${args[@]+"${args[@]}"} \
     || { err "the signing state was NOT opened (reason above): nothing is restored, nothing was signed."; rm -rf -- "$sd"; return 1; }
   warn "Compare the NEWEST lines above with the sheet before going on."
