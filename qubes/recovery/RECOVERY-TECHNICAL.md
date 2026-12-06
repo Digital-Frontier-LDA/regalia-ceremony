@@ -219,7 +219,15 @@ empty primary registry. Use `"${pin_command[@]}" intent` before signing its firs
 with that empty registry, then prepare, sign and publish the advance. Complete enrollment
 before minting or recovering a KMS device.
 
-After each completed backup, restore or retirement, finish the change in this order.
+Schedule a maintenance window for every post-commissioning finalization, including restore,
+retirement, reconciliation and any later backup. Commissioning finalizations run before
+production serving and need no window. The planned serving gap is fail-closed. From the
+moment the active chain advances until the node is admitted under the new epoch and digest,
+the KMS refuses key operations and returns HTTP 503 for readiness. It never serves under a stale epoch.
+Staged admission in `regalia-kms-97h` (P2) is the follow-up that can relax this window.
+[KMS epoch admission check](https://github.com/Digital-Frontier-LDA/regalia-kms/blob/78b7dddfdabff60c7849e5c8b4d290b74e98a0cf/internal/admission/admission.go#L529-L550)
+
+Finish each registry change in this order.
 
 1. Update the primary registry using the corresponding command below and
    `--state-dir "$current_signing_state"`. After genesis, also pass the pinned verifier's
@@ -237,14 +245,26 @@ After each completed backup, restore or retirement, finish the change in this or
    the signed envelope in the durable pending bundle.
 3. After genesis, prepare the pin advance and sign the next membership epoch with the
    offline root quorum. Confirm that epoch and digest at the terminal. Read back the
-   signed successor, then publish the exact staged chain, envelope and registry. Propagate
-   the committed chain to the fleet and follow the existing membership admission procedure
-   for the new epoch. Preserve the live state and the new chain in the ceremony evidence.
-4. Verify the updated primary against the new signed record. Verify each staged recovery
+   signed successor, then publish the exact staged chain, envelope and registry.
+   Propagate that committed chain during the window. Publication leaves finalization
+   incomplete. Preserve the live state and the new chain in the ceremony evidence.
+4. Verify admission on the node under the new epoch before touching any existing custody
+   copy. On the authenticated node console, run `python3 -Es -m deploy.baremetal.admission`
+   to read its live admission. Confirm it reports an unexpired normal or single-node
+   admission for the intended node, and that the node's authenticated
+   `/v1/health/ready` returns HTTP 200. Read admission again and confirm that the node,
+   epoch and full `manifest_digest` stayed the same across the readiness check. Record
+   those observed values, the readiness result and time in the ceremony evidence. Enter
+   `ADMITTED NODE_ID EPOCH MANIFEST_DIGEST` at `kms-pin confirm-admission` using the
+   values observed on the node. The offline tool checks the readback against its current
+   verified chain. A saved admission file or the ceremony's expected digest alone cannot
+   establish live serving. [Runtime admission and readiness](https://github.com/Digital-Frontier-LDA/regalia-kms/blob/78b7dddfdabff60c7849e5c8b4d290b74e98a0cf/deploy/baremetal/README.md#L239-L251)
+5. Verify the updated primary against the new signed record. Verify each staged recovery
    copy against it using the same trusted signing state and independently pinned root.
    After genesis use the published chain and the independent publication directory.
-5. Only then replace the recovery copies with the verified copies on the custodians'
-   approved break-glass media.
+   `verify-registry` refuses even a matching copy until the current tip has a confirmed
+   node readback. Only then replace the recovery copies with the verified copies on the
+   custodians' approved break-glass media and close finalization.
 
 ```bash
 verify_tools=()                 # Before genesis.
@@ -264,7 +284,18 @@ in the pending bundle. After a rebuild, pass its envelope first as an additional
 "${pin_command[@]}" sign --state-dir "$current_signing_state" --who "$operator" --out "$ram_out"
 "${pin_command[@]}" verify-pending
 "${pin_command[@]}" publish
+# After the live node checks in step 4:
+"${pin_command[@]}" confirm-admission
 ```
+
+If admission fails or stalls after publication, keep the maintenance window open and
+leave the old custody copies in place. Record the failure and preserve the published
+chain, card envelope and registry. Diagnose and correct the cause before trying again.
+Retry from the published tip using `kms-pin intent`, sign a new card record for the
+current registry and use `prepare`, `sign`, `verify-pending` and `publish` to append
+the next membership epoch. The previous tip remains in the chain. Never reinstall the
+older chain or reuse its admission report. Verify admission on the node for the
+corrective epoch, then verify and replace the custody copies in the same order.
 
 Keep the publication directory and its pending bundle through every interruption. A pending
 advance blocks ordinary verification, open and rebuild. With a saved signed membership
@@ -283,7 +314,8 @@ publication directory or replace the custody copies.
 Before genesis, also pass the live `--state-dir`. After genesis pass the verifier flags and
 the current `--chain` if using a chain supplied separately from the publication bundle.
 Verification requires the exact pinned fingerprint and refuses an older chain, even if its
-signature and all associated copies are valid. A rebuilt log preserves the authenticated
+signature and all associated copies are valid. After genesis it also requires the recorded
+readback for that tip. A rebuilt log preserves the authenticated
 chain-pinned record as its effective baseline when reopening. The rebuild record and its
 immediate successor must be intact. Use the current chain, publication directory and registry
 for both `offline-keys.py card-record --rebuild-from-disc` and `offline-keys.py state-open`.

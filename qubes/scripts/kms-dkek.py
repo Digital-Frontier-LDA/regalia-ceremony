@@ -601,7 +601,8 @@ def verify_registry(args, files):
         _, tip, _ = args.pin_store.current(head, chain_path=args.chain)
         record = args.pin_store.card(read_json(args.card_record), tip["card_record"])
         args.pin_store.check_registry(files, record)
-        print(f"Registry fingerprint verified against the current chain's card record {record['sequence']}.")
+        args.pin_store.require_admission(head, tip)
+        print(f"Registry fingerprint verified against the admitted chain's card record {record['sequence']}.")
         return
     require(not args.chain and args.state_dir, "pre-genesis verification needs the live --state-dir")
     lines = offline.read_signing_state(args.state_dir, args.root_key)

@@ -2515,12 +2515,19 @@ def kms_pin_command(args):
                  [str(directory / "manifest-signed.json"), str(directory / "chain.json")], state_dir=state)
             _fsync_dir(directory)
             store.publish(head, check_only=True)
-            print("Signed successor staged and verified. Publish it before replacing custody copies.")
+            print("Signed successor staged and verified. Publish it and confirm node admission before replacing custody copies.")
+        elif args.action == "confirm-admission":
+            _, tip, _ = store.current(head)
+            typed = _tty_ask("Type ADMITTED followed by the node ID, epoch and full manifest digest read back from the ready node: ")
+            store.confirm_admission(head, tip, typed)
+            print("Node admission confirmed for the current pin. Verify custody copies before replacing them.")
         else:
             successor = store.publish(head, check_only=args.action == "verify-pending")
             action = "Verified staged successor" if args.action == "verify-pending" else "Published current pin"
             print(f"{action} at epoch {successor['epoch']} with digest {successor['digest']}.")
             print(f"Chain, card envelope and registry: {store.directory / successor['bundle']}")
+            if args.action == "publish":
+                print("Awaiting node admission readback before custody replacement.")
 
 
 def bound_kms_pin(store, chain, registry, *, allow_unenrolled=False):
@@ -2589,6 +2596,7 @@ def main(argv=None):
     a.add_argument("--who", required=True)
     actions.add_parser("verify-pending", help="verify the exact signed successor without advancing the current pin")
     actions.add_parser("publish", help="read back and commit the exact signed successor as the current pin")
+    actions.add_parser("confirm-admission", help="record an operator's live readback of node admission for the published pin")
     s = sub.add_parser("sign", help="a signing session: the k shares on standard input, one per line")
     s.add_argument("--sealed", required=True)
     s.add_argument("--who", required=True, help="the person signing, as recorded")

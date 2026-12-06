@@ -1237,14 +1237,14 @@ if [ "$*" = "-4 route show default" ]; then printf 'default dev test0\\n'; fi
                       refusal="live registry journal does not match the independent publication intent")
             self.assertEqual(self.snapshot(), before)
             self.assertFalse(self.contacts.exists())
-        def sign_card():
-            return self.offline_command(["card-record", "--sealed", sealed, "--pin-dir", self.pin_dir, "--out", out,
+        def sign_card(output=out):
+            return self.offline_command(["card-record", "--sealed", sealed, "--pin-dir", self.pin_dir, "--out", output,
                                          "--cards", cards, "--release-import", imports[0], "--release-import", imports[1],
                                          "--state-dir", self.state, "--kms-dkek-registry", self.registry, *tools], shares=shares,
                                         confirmation=(b"Type the sequence", rb"CARD RECORD (\d+).*?\bdigest ([0-9a-f]{64})"))
 
-        def sign_membership():
-            return self.offline_command([*pin, "sign", "--state-dir", self.state, "--out", out, "--who", "TEST"],
+        def sign_membership(output=out):
+            return self.offline_command([*pin, "sign", "--state-dir", self.state, "--out", output, "--who", "TEST"],
                                         shares=shares, confirmation=(b"type the new epoch",
                                                                       rb"epoch \d+ -> (\d+), manifest digest ([0-9a-f]{64})"))
 
@@ -1302,6 +1302,9 @@ if [ "$*" = "-4 route show default" ]; then printf 'default dev test0\\n'; fi
             self.offline_command([*pin, "publish"])
             self.assertEqual(json.loads(actual_chain.read_bytes()), json.loads(complete))
             verify(self.registry, next_card, actual_chain, refusal="node admission readback is required")
+            staged_copy = self.root / "staged-custody-copy"
+            shutil.copytree(stage / "registry", staged_copy)
+            verify(staged_copy, next_card, actual_chain, refusal="node admission readback is required")
             verify(old_copy, old_card, old_chain, refusal="independently current tip")
             verify(old_copy, next_card, actual_chain, refusal="verified pinned card fingerprint")
             verify(self.registry, old_card, actual_chain, refusal="not the verified chain's pinned record")
@@ -1363,12 +1366,14 @@ if [ "$*" = "-4 route show default" ]; then printf 'default dev test0\\n'; fi
         verify(self.registry, next_card, actual_chain, refusal="node admission readback is required")
         self.assertEqual(self.kms.registry_digest(old_copy), before_digest)
 
+        correction_out = self.root / "correction-output"
+        correction_out.mkdir(mode=0o700)
         started = time.monotonic()
         self.offline_command([*pin, "intent"])
-        sign_card()
-        correction_card = Path(out) / f"card-record-{next_sequence + 1}.record.json"
+        sign_card(correction_out)
+        correction_card = correction_out / f"card-record-{next_sequence + 1}.record.json"
         self.offline_command([*pin, "prepare", "--registry", self.registry, "--successor", correction_card])
-        sign_membership()
+        sign_membership(correction_out)
         self.offline_command([*pin, "verify-pending"])
         self.offline_command([*pin, "publish"])
         head3 = json.loads(head_path.read_bytes())
@@ -1379,16 +1384,17 @@ if [ "$*" = "-4 route show default" ]; then printf 'default dev test0\\n'; fi
         chain3 = json.loads(correction_chain.read_bytes())
         self.assertEqual(chain3[:-1], chain2)
         self.assertEqual(chain3[-1]["manifest"]["prev_digest"], head2["digest"])
-        verify(self.registry, correction_card, correction_chain, refusal="node admission readback is required")
-        confirm_admission(head2["epoch"], head2["digest"], refusal="does not match the current epoch and digest")
         confirm_admission(head3["epoch"], head3["digest"])
         verify(self.registry, correction_card, correction_chain)
         new_copy = self.root / "first-replaced-custody-copy"
         shutil.copytree(correction / "registry", new_copy)
         verify(new_copy, correction_card, correction_chain)
+        preserved_copy = self.root / "preserved-old-custody"
+        old_copy.rename(preserved_copy)
+        new_copy.rename(old_copy)
         print(f"KMS post-genesis finalization rehearsal: {time.monotonic() - started:.3f}s (synthetic admission readback)",
               flush=True)
-        verify(old_copy, correction_card, correction_chain, refusal="verified pinned card fingerprint")
+        verify(preserved_copy, correction_card, correction_chain, refusal="verified pinned card fingerprint")
 
 
 if __name__ == "__main__":

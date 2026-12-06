@@ -18,6 +18,7 @@ CARD = "card-record.json"
 REGISTRY = "registry"
 PROPOSAL = "manifest-proposal.json"
 ENVELOPE = "manifest-signed.json"
+ADMISSION = "admission-readback.json"
 
 
 def manifest_digest(manifest):
@@ -142,6 +143,30 @@ class PinStore:
                      or fingerprint == self.offline.kms_registry_digest(files),
                      "registry does not match the verified pinned card fingerprint")
 
+    def check_admission(self, head, tip, evidence):
+        self.offline._exact(evidence, ("node_id", "epoch", "manifest_digest"), "node admission readback")
+        self.require(type(evidence["epoch"]) is int and evidence["epoch"] == head["epoch"]
+                     and evidence["manifest_digest"] == head["digest"],
+                     "node admission readback does not match the current epoch and digest")
+        self.require(any(node["node_id"] == evidence["node_id"] and node["state"] in ("ACTIVE", "DRAINING")
+                         for node in tip["nodes"]), "admission readback names a node that is not a serving node in this manifest")
+
+    def confirm_admission(self, head, tip, typed):
+        fields = typed.split()
+        self.require(len(fields) == 4 and fields[0] == "ADMITTED",
+                     "readback must report ADMITTED followed by the node ID, epoch and manifest digest")
+        _, node, epoch, digest = fields
+        self.require(epoch == str(head["epoch"]), "node admission readback does not match the current epoch and digest")
+        evidence = {"node_id": node, "epoch": head["epoch"], "manifest_digest": digest}
+        self.check_admission(head, tip, evidence)
+        self.store(self.directory / head["bundle"] / ADMISSION, evidence)
+
+    def require_admission(self, head, tip):
+        path = self.directory / head["bundle"] / ADMISSION
+        self.require(path.is_file(), "node admission readback is required before replacing custody copies")
+        evidence = json.loads(read_bytes(path, 4096))
+        self.check_admission(head, tip, evidence)
+
     def current(self, head, *, chain_path=None, allow_pending=False):
         self.require(not head["pending"] or allow_pending, "a pin advance is pending; verify or complete the staged successor")
         self.require(head["epoch"], "the trusted publication directory has no verified post-genesis tip")
@@ -182,6 +207,8 @@ class PinStore:
         record = self.card(document, tip["card_record"])
         files = self.offline.kms_registry_files(registry)
         self.check_registry(files, record, allow_empty=True)
+        if tip["epoch"] == head["epoch"]:
+            return tip             # Keep the existing bundle and any admission readback for this exact tip.
         bundle = self.directory / f"adopt-{tip['epoch']}-{digest}"
         bundle.mkdir(mode=0o700, exist_ok=True)
         self.offline._state_dir_info(bundle)
