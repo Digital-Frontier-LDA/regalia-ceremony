@@ -248,7 +248,7 @@ Finish each registry change in this order.
    signed successor, then publish the exact staged chain, envelope and registry.
    Propagate that committed chain during the window. Publication leaves finalization
    incomplete. Preserve the live state and the new chain in the ceremony evidence.
-4. Verify admission on the node under the new epoch before touching any existing custody
+4. Verify admission on the node under the new epoch before replacing any existing custody
    copy. On the authenticated node console, run `python3 -Es -m deploy.baremetal.admission`
    to read its live admission. Confirm it reports an unexpired normal or single-node
    admission for the intended node, and that the node's authenticated
@@ -296,6 +296,14 @@ current registry and use `prepare`, `sign`, `verify-pending` and `publish` to ap
 the next membership epoch. The previous tip remains in the chain. Never reinstall the
 older chain or reuse its admission report. Verify admission on the node for the
 corrective epoch, then verify and replace the custody copies in the same order.
+
+The hosted emulator measured **2.779 seconds** for a post-genesis corrective finalization.
+This was wall-clock time from durable intent through both offline-root signing commands,
+verification and publication of the new tip, synthetic admission readback, and replacement
+of a test custody copy. It excluded the preceding token and registry operation, real
+chain propagation, live lease acquisition and node readiness, and time for operators to
+assemble the quorum or handle physical media. It did not measure the production serving gap.
+[Emulator rehearsal log](https://github.com/Digital-Frontier-LDA/regalia-ceremony/actions/runs/47651699556/job/146088989979)
 
 Keep the publication directory and its pending bundle through every interruption. A pending
 advance blocks ordinary verification, open and rebuild. With a saved signed membership
