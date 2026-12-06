@@ -431,14 +431,13 @@ exec "$TEST_HSM_MODEL" "$@"
         self.transcription.assert_called_once()
         self.assertEqual(self.snapshot(), before)
 
-    def drive_handwritten_backup(self, record, inputs):
+    def drive_handwritten_backup(self, inputs, run_backup, *, on_display=None):
         child, terminal = pty.fork()
         if child == 0:
             status = 1
             try:
                 with self.fake_volumes():
-                    self.kms.backup(self.backup_args(), record)
-                status = 0
+                    status = run_backup() or 0
             except Exception as error:
                 print(error, file=sys.stderr, flush=True)
             finally:
@@ -470,6 +469,8 @@ exec "$TEST_HSM_MODEL" "$@"
                 expect(b"for its holder's handwritten form. ")
                 os.write(terminal, b"\n")
                 expect(b"Press Enter to clear. ")
+                if on_display is not None:
+                    on_display(transcript)
                 os.write(terminal, b"\n")
                 expect(b"Type the four fields back from the handwritten form: ")
                 self.assertFalse(termios.tcgetattr(terminal)[3] & termios.ECHO)
@@ -499,8 +500,12 @@ exec "$TEST_HSM_MODEL" "$@"
         forms = [self.kms.form_line(record, share).replace(" ", "  ").encode("ascii") for share in shares]
         index, value = shares[-1]
         wrong = self.kms.form_line(record, (index, value ^ 1)).encode("ascii")
+
+        def run_backup():
+            self.kms.backup(self.backup_args(), record)
+
         before = self.snapshot()
-        status, transcript = self.drive_handwritten_backup(record, [*forms[:-1], wrong])
+        status, transcript = self.drive_handwritten_backup([*forms[:-1], wrong], run_backup)
         self.assertNotEqual(status, 0)
         self.assertIn(b"handwritten share readback differs", transcript)
         self.assertEqual(self.snapshot(), before)
@@ -508,7 +513,7 @@ exec "$TEST_HSM_MODEL" "$@"
         prior = self.sign_registry(material, self.registry)
         old_copy = self.root / "before-backup"
         shutil.copytree(self.registry, old_copy)
-        status, transcript = self.drive_handwritten_backup(record, forms)
+        status, transcript = self.drive_handwritten_backup(forms, run_backup)
         self.assertEqual(status, 0, bytes(transcript[-512:]))
         self.assertFalse(stage.exists())
         self.assertTrue(self.kms.read_json(self.registry / f"{DEVICE_A}.json")["backed_up"])
@@ -1153,6 +1158,34 @@ if [ "$*" = "-4 route show default" ]; then printf 'default dev test0\\n'; fi
             with no_log():
                 verify(old_copy, old_card, old_chain, refusal="pin advance is pending")
                 self.offline_command([*pin, "publish"], refusal="No such file")
+
+        with self.subTest("backup records intent before displaying the first share"):
+            record = self.kms.read_json(self.registry / f"{DEVICE_A}.json")
+            self.stage(record)
+            self.transcription_patch.stop()
+            head = self.pin_dir / "current.json"
+            self.assertFalse(json.loads(head.read_bytes())["pending"])
+            command = ["backup", "--registry", str(self.registry), "--state-dir", str(self.state), "--pin-dir",
+                       str(self.pin_dir), "--device", DEVICE_A, "--work", str(self.work), *tools]
+            for path in self.media:
+                command.extend(("--media", str(path)))
+
+            def backup():
+                with patch.dict(os.environ, self.env):
+                    return self.kms.main(command)
+
+            index, value = fixture_shares()[0]
+
+            def check_intent(transcript):
+                self.assertIn(self.kms.form_line(record, (index, value)).encode("ascii"), transcript)
+                self.assertTrue(json.loads(head.read_bytes())["pending"], "plaintext share displayed before durable intent")
+
+            before = self.snapshot()
+            wrong = self.kms.form_line(record, (index, value ^ 1)).encode("ascii")
+            status, transcript = self.drive_handwritten_backup([wrong], backup, on_display=check_intent)
+            self.assertNotEqual(status, 0)
+            self.assertIn(b"handwritten share readback differs", transcript)
+            self.assertEqual(self.snapshot(), before)
 
         self.offline_command([*pin, "intent"])
         pending_refusals()
