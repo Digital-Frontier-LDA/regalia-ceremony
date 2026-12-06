@@ -269,7 +269,9 @@ in the pending bundle. After a rebuild, pass its envelope first as an additional
 Keep the publication directory and its pending bundle through every interruption. A pending
 advance blocks ordinary verification, open and rebuild. With a saved signed membership
 envelope, `verify-pending` and `publish` can verify or complete only the staged successor
-with the old pin still current, even if the live log is lost. If required staged artifacts
+with the old pin still current, even if the live log is lost. Publication reconstructs a
+missing chain-out or an interrupted write of that exact chain from the verified envelope,
+then verifies the reconstructed file before moving the pin. If required staged artifacts
 are missing and the live state is lost, stop. Do not select an older chain, recreate the
 publication directory or replace the custody copies.
 

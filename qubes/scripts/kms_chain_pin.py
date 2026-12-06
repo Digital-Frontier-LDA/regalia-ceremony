@@ -271,18 +271,30 @@ class PinStore:
     def publish(self, head, *, check_only=False):
         bundle, base, _, candidate = self.staged(head)
         signed = json.loads(read_bytes(bundle / ENVELOPE, 1 << 20))
+        self.require(isinstance(signed, dict) and signed.get("manifest") == candidate,
+                     "signed successor does not contain the exact staged proposal")
         path = bundle / CHAIN
         appended = [*base, signed]
-        chain, tip = (self.verify_chain(path) if path.exists()
-                      else self.verify_chain_bytes(self.offline.canonical(appended)))
+        canonical = self.offline.canonical(appended)
+        chain, tip = self.verify_chain_bytes(canonical)
         self.require(chain == appended and tip == candidate,
                      "signed successor does not extend the current tip with the exact staged proposal")
+        # A hard stop can leave a strict prefix of the pinned signer's chain-out.
+        # Preserve unexpected content, and authenticate the successor independently of this file.
+        try:
+            existing = read_bytes(path)
+        except FileNotFoundError:
+            existing = None
+        representations = (json.dumps(appended, sort_keys=True).encode() + b"\n", canonical + b"\n")
+        rebuild = existing is None or any(data.startswith(existing) and data != existing for data in representations)
+        if not rebuild and existing not in representations:
+            self.require(self.verify_chain_bytes(existing)[0] == chain, "existing chain-out differs from the signed successor")
         successor = dict(head, epoch=tip["epoch"], digest=manifest_digest(tip), bundle=bundle.name, pending="",
                          target="", previous_registry="")
         if not check_only:
             # The signed artifacts are already durable. Only this atomic pointer change makes the pin current.
-            if not path.exists():
-                self.store(path, chain)
+            if rebuild:
+                self.store(path, chain, replace=existing is not None)
                 self.require(self.verify_chain(path)[0] == chain, "recovered chain failed readback")
             self.offline._fsync_dir(bundle)
             self.store(self.directory / HEAD, successor, replace=True)
